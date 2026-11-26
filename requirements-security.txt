@@ -1,0 +1,2 @@
+# Python 3.9+; install matching platform wheels into .vendor.
+sqlcipher3==0.6.3

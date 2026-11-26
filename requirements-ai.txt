@@ -1,0 +1,10 @@
+# Local AI Strategy Engine dependencies (Kronos-small + Qlib Alpha158 LightGBM + PyTorch GRU)
+torch>=2.0.0
+lightgbm>=4.0.0
+numpy>=1.24.0
+pandas>=2.0.0
+scikit-learn>=1.3.0
+einops>=0.8.0
+huggingface_hub>=0.25.0
+safetensors>=0.4.0
+tqdm>=4.65.0

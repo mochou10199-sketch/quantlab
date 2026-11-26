@@ -1,0 +1,56 @@
+[
+  {
+    "id": "STATE-001",
+    "name": "项目生成状态",
+    "initialState": "draft",
+    "states": [
+      "draft",
+      "queued",
+      "running",
+      "waiting_confirmation",
+      "succeeded",
+      "failed"
+    ],
+    "terminalStates": [
+      "succeeded",
+      "failed"
+    ],
+    "transitions": [
+      {
+        "from": "draft",
+        "event": "submit",
+        "to": "queued",
+        "guard": "idea 非空且 idempotencyKey 有效",
+        "sideEffect": "创建项目版本并投递阶段任务"
+      },
+      {
+        "from": "queued",
+        "event": "worker_started",
+        "to": "running",
+        "guard": "任务被唯一消费者领取",
+        "sideEffect": "记录开始时间和 requestId"
+      },
+      {
+        "from": "running",
+        "event": "quality_gate_passed",
+        "to": "waiting_confirmation",
+        "guard": "所有阶段通过结构和一致性校验",
+        "sideEffect": "保存版本并等待相关方确认"
+      },
+      {
+        "from": "running",
+        "event": "model_error",
+        "to": "failed",
+        "guard": "模型请求失败或结构不合格且重试耗尽",
+        "sideEffect": "记录错误、保留输入并允许人工接管"
+      },
+      {
+        "from": "waiting_confirmation",
+        "event": "confirm",
+        "to": "succeeded",
+        "guard": "相关方确认待确认项与假设清单",
+        "sideEffect": "写入确认状态并记录审计事件"
+      }
+    ]
+  }
+]

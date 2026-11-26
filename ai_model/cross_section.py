@@ -1,0 +1,184 @@
+"""Cross-sectional data cache, rank normalization, and style neutralization.
+
+Inspired by institutional multi-factor pipelines (e.g. Microsoft Qlib / High-Flyer):
+- Caches real public 5y daily OHLCV panels per market locally under runtime/ai_models/panels/
+  so repeated Walk-Forward trainings and portfolio backtests are fast and reproducible.
+- Applies strictly date-local (cross-sectional) rank normalization to [-1, 1] and
+  OLS residualization against volatility and liquidity proxy (log dollar volume)
+  without any lookahead across dates.
+"""
+import json
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from features import FEATURE_NAMES, alpha158, bars_frame
+from lgbm_engine import MARKET_BENCHMARK, MARKET_UNIVERSE, _fetch_yahoo_bars
+
+ROOT = Path(__file__).resolve().parent.parent
+PANEL_DIR = ROOT / 'runtime' / 'ai_models' / 'panels'
+
+# 24 core OHLCV/alpha features fed into the sequence GRU model (compact, fast, high signal)
+GRU_FEATURES = [
+    'KMID', 'KLEN', 'KMID2', 'KUP', 'KLOW', 'KSFT',
+    'ROC5', 'ROC10', 'ROC20', 'MA5', 'MA10', 'MA20', 'MA60',
+    'STD5', 'STD20', 'BETA5', 'BETA20', 'RSQR20', 'RSV20',
+    'CORR5', 'CORR20', 'CNTD5', 'CNTD20', 'VMA5',
+]
+
+
+def load_market_bars(market, refresh=False, max_age_hours=24):
+    """Load or incrementally fetch real 5y daily bars for the market universe + index benchmark."""
+    market = market.upper()
+    if market not in MARKET_UNIVERSE:
+        raise ValueError('市场必须为 CN、HK 或 US')
+    PANEL_DIR.mkdir(parents=True, exist_ok=True)
+    cache_path = PANEL_DIR / f'{market}_5y.json'
+    existing = {}
+    existing_bench = None
+    bench_ticker, bench_name = MARKET_BENCHMARK[market]
+
+    if cache_path.exists():
+        try:
+            cached = json.loads(cache_path.read_text(encoding='utf-8'))
+            age_hours = (time.time() - cache_path.stat().st_mtime) / 3600.0
+            existing = cached.get('stocks') or {}
+            existing_bench = cached.get('benchmark')
+            # Reuse cache directly if fresh and already covers expanded universe + benchmark
+            if not refresh and age_hours < max_age_hours and len(existing) >= min(40, int(len(MARKET_UNIVERSE[market]) * 0.6)) and existing_bench:
+                return cached
+        except Exception:
+            existing = {}
+
+    stocks = {} if refresh else dict(existing)
+    missing = [t for t in MARKET_UNIVERSE[market] if t not in stocks]
+
+    def _fetch_one(ticker):
+        try:
+            bars = _fetch_yahoo_bars(ticker, range_str='5y', timeout=12)
+            return ticker, bars if len(bars) >= 120 else None
+        except Exception:
+            return ticker, None
+
+    if missing:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for ticker, bars in pool.map(_fetch_one, missing):
+                if bars:
+                    stocks[ticker] = bars
+
+    bench = existing_bench if (existing_bench and not refresh) else None
+    if not bench:
+        try:
+            b_bars = _fetch_yahoo_bars(bench_ticker, range_str='5y', timeout=15)
+            if len(b_bars) >= 120:
+                bench = {'ticker': bench_ticker, 'name': bench_name, 'bars': b_bars}
+        except Exception:
+            pass
+
+    if len(stocks) < 5:
+        if cache_path.exists():
+            return json.loads(cache_path.read_text(encoding='utf-8'))
+        raise RuntimeError(f'{market} 可用历史股票不足（仅 {len(stocks)} 只），请稍后重试')
+
+    payload = {
+        'market': market,
+        'fetchedAt': datetime.now(timezone.utc).isoformat(),
+        'symbolCount': len(stocks),
+        'benchmark': bench,
+        'stocks': stocks,
+    }
+    cache_path.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+    return payload
+
+
+def _neutralize_matrix(values, exposures):
+    """OLS residualize each column of `values` (N x F) against `exposures` (N x E) on a single date."""
+    n = values.shape[0]
+    if n < exposures.shape[1] + 3:
+        return values
+    X = np.column_stack([np.ones(n, dtype=np.float64), exposures])
+    # Replace NaNs in exposures with column median (0 after rank norm)
+    X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
+    Y = np.nan_to_num(values, nan=0.0, posinf=0.0, neginf=0.0)
+    with np.errstate(divide='ignore', over='ignore', invalid='ignore'):
+        xtx = X.T @ X + 1e-6 * np.eye(X.shape[1])
+        beta = np.linalg.solve(xtx, X.T @ Y)
+        resid = Y - X @ beta
+    resid = np.nan_to_num(resid, nan=0.0, posinf=0.0, neginf=0.0)
+    resid[np.isnan(values)] = np.nan
+    return resid
+
+
+def build_cross_sectional_panel(market, horizon=5, neutralize=True, refresh=False):
+    """Build a strictly causal multi-stock panel with Alpha158 + cross-sectional rank/neutralization.
+
+    Returns dict with:
+      panel: DataFrame indexed by (date, symbol) with FEATURE_NAMES + raw_close, raw_open,
+             vol20, fwd_ret, excess_fwd_ret, label
+      dates: sorted unique pd.Timestamp array
+      symbols: list of tickers
+      fetchedAt: ISO timestamp of underlying real data
+    """
+    raw = load_market_bars(market, refresh=refresh)
+    frames = []
+    for sym, bars in raw['stocks'].items():
+        df = bars_frame(bars)
+        if len(df) < 120:
+            continue
+        feats = alpha158(df)
+        feats['__open__'] = df['open']
+        feats['__close__'] = df['close']
+        feats['__volume__'] = df['volume']
+        feats['__vol20__'] = df['close'].pct_change().rolling(20).std(ddof=0)
+        feats['__liq20__'] = np.log((df['close'] * df['volume']).rolling(20).mean().clip(lower=1.0) + 1.0)
+        # Forward `horizon`-day return from close[t] to close[t+horizon] (used ONLY as training label)
+        feats['__fwd_ret__'] = (df['close'].shift(-horizon) / df['close'] - 1.0).clip(-0.35, 0.35)
+        # Next-day open-to-open return for realistic execution accounting
+        feats['__next_open__'] = df['open'].shift(-1)
+        feats['__symbol__'] = sym
+        feats['__date__'] = df.index
+        frames.append(feats.iloc[60:])
+
+    if not frames:
+        raise RuntimeError(f'{market} 无法构建横截面面板')
+
+    panel = pd.concat(frames, ignore_index=True)
+    panel = panel.sort_values(['__date__', '__symbol__']).reset_index(drop=True)
+
+    # Cross-sectional excess forward return (strip market beta on each date)
+    date_mean_fwd = panel.groupby('__date__')['__fwd_ret__'].transform('mean')
+    panel['__excess_fwd__'] = panel['__fwd_ret__'] - date_mean_fwd
+
+    # Cross-sectional rank normalization to [-1, 1] per date (strictly same-date, zero lookahead)
+    feat_cols = list(FEATURE_NAMES)
+    ranked = panel.groupby('__date__')[feat_cols].rank(pct=True) * 2.0 - 1.0
+
+    if neutralize:
+        # Neutralize against same-day volatility rank & liquidity rank
+        exp_df = panel.groupby('__date__')[['__vol20__', '__liq20__']].rank(pct=True) * 2.0 - 1.0
+        arr = ranked.values.astype(np.float64)
+        exp_arr = exp_df.values.astype(np.float64)
+        # Group slices by date (panel is already sorted by __date__)
+        dates_arr = panel['__date__'].values
+        boundaries = np.flatnonzero(dates_arr[1:] != dates_arr[:-1]) + 1
+        starts = np.concatenate(([0], boundaries))
+        ends = np.concatenate((boundaries, [len(panel)]))
+        for s, e in zip(starts, ends):
+            if e - s >= 6:
+                arr[s:e] = _neutralize_matrix(arr[s:e], exp_arr[s:e])
+        panel[feat_cols] = arr.astype(np.float32)
+    else:
+        panel[feat_cols] = ranked.values.astype(np.float32)
+
+    return {
+        'market': market.upper(),
+        'panel': panel,
+        'dates': np.sort(panel['__date__'].unique()),
+        'symbols': sorted(raw['stocks'].keys()),
+        'benchmark': raw.get('benchmark'),
+        'fetchedAt': raw.get('fetchedAt'),
+    }

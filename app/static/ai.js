@@ -1,0 +1,318 @@
+'use strict';
+
+async function aiModelPage() {
+  const token = state.pageToken;
+  $('#content').innerHTML =
+    heading(
+      'LOCAL AI STRATEGY ENGINE',
+      'AI 策略模型 · Kronos + LightGBM Alpha158',
+      '本地运行清华大学开源 Kronos-small 金融 K 线基础模型（24.7M）与 Microsoft Qlib Alpha158 因子 LightGBM 排序模型，覆盖 A 股、港股与美股。'
+    ) +
+    `<div id="ai-status-area"><div class="loading">正在连接本地 AI 模型服务…</div></div>
+     <div class="grid">
+       <section class="panel">
+         <div class="panel-head"><h2>单股实时融合推理</h2><span class="pill">Kronos + Alpha158</span></div>
+         <form id="ai-predict-form">
+           <div class="form-grid">
+             <div class="field"><label for="ai-market">市场</label>
+               <select id="ai-market" name="market">
+                 <option value="CN">中国 A 股（CN）</option>
+                 <option value="HK">香港股票（HK）</option>
+                 <option value="US">美国股票（US）</option>
+               </select>
+             </div>
+             ${field('ai-symbol', '股票代码', 'sh600519', 'text', 'required maxlength="20" placeholder="CN: sh600519 / HK: 00700 / US: AAPL"')}
+             ${field('ai-horizon', '预测交易日数', 5, 'number', 'min="1" max="20" step="1" required')}
+             ${field('ai-weight', 'LightGBM 权重（其余为 Kronos）', 0.6, 'number', 'min="0" max="1" step="0.05" required')}
+           </div>
+           <div class="form-grid">
+             <div class="field"><label for="ai-dataset">或直接选择已导入数据集</label>
+               <select id="ai-dataset"><option value="">— 按上方市场与代码实时读取 —</option>${options(state.data)}</select>
+             </div>
+             <div class="field"><label for="ai-use-kronos">启用 Kronos K 线模型</label>
+               <select id="ai-use-kronos" name="useKronos"><option value="1" selected>是（Kronos + LightGBM 融合）</option><option value="0">否（仅 LightGBM Alpha158）</option></select>
+             </div>
+           </div>
+           <div class="error" id="ai-predict-error" role="alert"></div>
+           <button class="primary" type="submit">✦ 运行本地 AI 融合预测</button>
+         </form>
+       </section>
+       <section class="panel">
+         <h2>模型架构与风险边界</h2>
+         <p><strong>1. Kronos-small（零样本 K 线基础模型）</strong>：基于全球 45+ 交易所 120 亿条 K 线预训练，直接对 OHLCV 序列进行自回归预测，输出未来多日收盘路径与预期收益。</p>
+         <p><strong>2. LightGBM + Alpha158（横截面因子排序）</strong>：按 Microsoft Qlib 定义计算 158 维量价因子，使用各市场真实公开日线、严格按时间切分（前 80% 训练并留出 5 日隔离期，后 20% 样本外验证）。</p>
+         <p><strong>3. 严格无未来函数</strong>：所有回测和实时推理仅使用收盘时点可见的历史日线；回测与自动交易均受交易所涨跌停、T+1、手数、费用与风控约束。</p>
+         <div class="notice warn">AI 预测为统计与序列模型输出，历史样本外 IC 不代表未来实盘收益，不构成投资建议。</div>
+       </section>
+     </div>
+     <div id="ai-predict-result"></div>
+     <section class="panel">
+       <div class="panel-head">
+         <h2>横截面 Top-K 组合回测 · Walk-Forward 多模型集成（迷你幻方引擎）</h2>
+         <span class="pill">LightGBM + PyTorch GRU · 严格样本外</span>
+       </div>
+       <p class="sub">按时间滚动重训（每 120 交易日重训一次并留出 5 日隔离期），每日横截面 Rank 归一化 + 波动率/流动性中性化，执行 Top-K / Drop-N 轮动与波动率倒数（Risk Parity）配权，计入佣金、滑点与卖方印花税。运行完成后自动更新最新 Top-K 目标组合供模拟盘自动轮动使用。</p>
+       <form id="ai-portfolio-form">
+         <div class="form-grid">
+           <div class="field"><label for="pf-market">市场股票池</label>
+             <select id="pf-market" name="market">
+               <option value="CN">中国 A 股核心池（CN）</option>
+               <option value="HK">香港核心池（HK）</option>
+               <option value="US">美股核心池（US）</option>
+             </select>
+           </div>
+           ${field('pf-topK', '持仓只数（Top-K）', 8, 'number', 'min="2" max="20" step="1" required')}
+           ${field('pf-nDrop', '单次最多换出（Drop-N）', 2, 'number', 'min="1" max="10" step="1" required')}
+           ${field('pf-rebalance', '调仓周期（交易日）', 15, 'number', 'min="1" max="30" step="1" required')}
+           <div class="field"><label for="pf-weighting">组合配权方式</label>
+             <select id="pf-weighting" name="weighting">
+               <option value="inv_vol" selected>波动率倒数（Risk Parity）</option>
+               <option value="equal">等权分配（Equal Weight）</option>
+             </select>
+           </div>
+           <div class="field"><label for="pf-useGru">多模型集成</label>
+             <select id="pf-useGru" name="useGru">
+               <option value="1" selected>LightGBM + PyTorch GRU 双家族集成</option>
+               <option value="0">仅 LightGBM Alpha158（更快）</option>
+             </select>
+           </div>
+           <div class="field"><label for="pf-neutralize">风格中性化</label>
+             <select id="pf-neutralize" name="neutralize">
+               <option value="1" selected>开启（波动率 + 流动性中性化）</option>
+               <option value="0">关闭（仅横截面 Rank 归一化）</option>
+             </select>
+           </div>
+           ${field('pf-feeBps', '佣金（基点）', 3, 'number', 'min="0" max="50" step="0.5" required')}
+           ${field('pf-slipBps', '滑点（基点）', 5, 'number', 'min="0" max="50" step="0.5" required')}
+         </div>
+         <div class="error" id="ai-portfolio-error" role="alert"></div>
+         <button class="primary" type="submit">▷ 运行 Walk-Forward 组合回测并更新 Top-K 排名</button>
+       </form>
+     </section>
+     <div id="ai-portfolio-result"></div>`;
+
+  const loadStatus = async () => {
+    try {
+      const s = await api('/api/ai/status');
+      if (token !== state.pageToken || !$('#ai-status-area')) return;
+      const k = s.kronos || {};
+      const lgbm = s.lgbm || {};
+      const mkts = lgbm.markets || {};
+      const tr = lgbm.training || {};
+      const marketCard = (code, title) => {
+        const info = mkts[code] || {};
+        const m = info.meta || {};
+        const oos = m.oosMetrics || {};
+        return `<div class="panel">
+          <div class="panel-head"><h3>${title}（${code}）</h3><span class="badge ${info.trained ? 'confirmed' : 'pending'}">${info.trained ? '已训练' : '未训练'}</span></div>
+          ${info.trained ? `
+            <p class="sub">训练样本 ${m.trainSamples} · 验证样本 ${m.valSamples} · 股票数 ${m.symbolCount}</p>
+            <p class="sub">验证区间 ${escape(m.valPeriod?.[0] || '—')} 至 ${escape(m.valPeriod?.[1] || '—')}</p>
+            <div class="stats">
+              ${stat('样本外 RankIC', oos.dailyRankIc == null ? '—' : oos.dailyRankIc.toFixed(4), '日均截面 RankIC')}
+              ${stat('样本外 IC', oos.ic == null ? '—' : oos.ic.toFixed(4), '皮尔逊相关')}
+              ${stat('方向准确率', oos.directionalAccuracy == null ? '—' : (oos.directionalAccuracy * 100).toFixed(1) + '%', '5 日涨跌方向')}
+            </div>
+            <p class="footer-note">训练时间：${escape(m.trainedAt ? new Date(m.trainedAt).toLocaleString('zh-CN') : '—')}</p>
+          ` : '<p class="sub">尚未生成该市场模型权重，点击下方按钮使用真实公开历史数据训练。</p>'}
+          <button type="button" data-train-market="${code}" ${tr.running ? 'disabled' : ''}>重新训练 ${code} 模型</button>
+        </div>`;
+      };
+      $('#ai-status-area').innerHTML = `
+        <section class="panel">
+          <div class="panel-head">
+            <h2>本地模型服务状态</h2>
+            <div>
+              <span class="badge ${s.available ? 'confirmed' : 'failed'}">${s.available ? 'AI 服务在线' : 'AI 服务离线'}</span>
+              <button type="button" id="ai-train-all" ${!s.available || tr.running ? 'disabled' : ''}>一键训练全部三市场</button>
+            </div>
+          </div>
+          ${s.available ? `
+            <div class="stats">
+              ${stat('Kronos-small', k.loaded ? '已加载' : (k.weightsCached ? '权重已缓存（按需加载）' : '未下载'), `设备 ${k.device || '待加载'} · 24.7M 参数`)}
+              ${stat('Alpha158 因子', lgbm.featureCount || 158, 'Qlib 量价因子体系')}
+              ${stat('训练任务', tr.running ? '训练中' : '空闲', escape(tr.stage || '等待指令'))}
+            </div>
+          ` : `<div class="error">无法连接本地 AI 服务（${escape(s.endpoint || '')}）：${escape(s.error || '请确认 .venv-ai 已就绪')}</div>`}
+        </section>
+        <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));">
+          ${marketCard('CN', '中国 A 股')}
+          ${marketCard('HK', '香港股票')}
+          ${marketCard('US', '美国股票')}
+        </div>`;
+
+      const startTrain = async (market) => {
+        try {
+          await api('/api/ai/train', 'POST', { market, horizon: 5 });
+          toast(`已启动 ${market} LightGBM Alpha158 训练任务，请稍候…`);
+          loadStatus();
+        } catch (e) {
+          toast('启动训练失败：' + e.message);
+        }
+      };
+      if ($('#ai-train-all')) $('#ai-train-all').onclick = () => startTrain('ALL');
+      document.querySelectorAll('[data-train-market]').forEach(btn => {
+        btn.onclick = () => startTrain(btn.dataset.trainMarket);
+      });
+      if (tr.running && token === state.pageToken && location.pathname === '/ai') {
+        setTimeout(loadStatus, 3000);
+      }
+    } catch (e) {
+      if ($('#ai-status-area')) $('#ai-status-area').innerHTML = `<div class="error">读取 AI 状态失败：${escape(e.message)}</div>`;
+    }
+  };
+  await loadStatus();
+
+  $('#ai-dataset').onchange = () => {
+    const id = $('#ai-dataset').value;
+    const ds = state.data.find(x => x.id === id);
+    if (ds) {
+      const [mkt, sym] = ds.symbol.includes(':') ? ds.symbol.split(':', 2) : [ds.market, ds.symbol];
+      if (['CN', 'HK', 'US'].includes(mkt)) $('#ai-market').value = mkt;
+      $('#ai-symbol').value = sym;
+    }
+  };
+
+  $('#ai-predict-form').onsubmit = async (event) => {
+    event.preventDefault();
+    const btn = event.submitter;
+    btn.disabled = true;
+    btn.textContent = '正在执行 Kronos + LightGBM 推理…';
+    $('#ai-predict-error').textContent = '';
+    try {
+      const dsId = $('#ai-dataset').value;
+      const payload = {
+        horizon: Number($('#ai-horizon').value),
+        lgbmWeight: Number($('#ai-weight').value),
+        useKronos: $('#ai-use-kronos').value === '1',
+      };
+      if (dsId) {
+        payload.datasetId = dsId;
+      } else {
+        payload.market = $('#ai-market').value;
+        payload.symbol = $('#ai-symbol').value.trim();
+      }
+      const res = await api('/api/ai/predict', 'POST', payload);
+      renderAIPredictResult(res);
+      loadStatus();
+    } catch (e) {
+      $('#ai-predict-error').textContent = e.message;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '✦ 运行本地 AI 融合预测';
+    }
+  };
+
+  $('#ai-portfolio-form').onsubmit = async (event) => {
+    event.preventDefault();
+    const btn = event.submitter;
+    btn.disabled = true;
+    btn.textContent = '正在执行 Walk-Forward 滚动训练与组合回测（约 15–40 秒）…';
+    $('#ai-portfolio-error').textContent = '';
+    try {
+      const payload = {
+        market: $('#pf-market').value,
+        topK: Number($('#pf-topK').value),
+        nDrop: Number($('#pf-nDrop').value),
+        rebalanceDays: Number($('#pf-rebalance').value),
+        weighting: $('#pf-weighting').value,
+        useGru: $('#pf-useGru').value === '1',
+        neutralize: $('#pf-neutralize').value === '1',
+        feeBps: Number($('#pf-feeBps').value),
+        slippageBps: Number($('#pf-slipBps').value),
+      };
+      const res = await api('/api/ai/portfolio/backtest', 'POST', payload);
+      renderPortfolioResult(res);
+      toast(`${res.market} 组合回测完成（耗时 ${res.elapsedSeconds}s），最新 Top-${res.config.topK} 目标组合已更新。`);
+    } catch (e) {
+      $('#ai-portfolio-error').textContent = e.message;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '▷ 运行 Walk-Forward 组合回测并更新 Top-K 排名';
+    }
+  };
+}
+
+function renderPortfolioResult(r) {
+  const m = r.metrics;
+  $('#ai-portfolio-result').innerHTML = `
+    <section class="panel">
+      <div class="panel-head">
+        <h2>${escape(r.market)} 组合样本外回测报告（${escape(r.oosPeriod[0])} 至 ${escape(r.oosPeriod[1])}）</h2>
+        <span class="pill">${r.config.useGru ? 'LightGBM + PyTorch GRU' : 'LightGBM'} · ${r.config.weighting === 'inv_vol' ? '波动率倒数配权' : '等权'}</span>
+      </div>
+      <div class="stats">
+        ${stat('策略年化收益', pct(m.annualReturn), '累计 ' + pct(m.totalReturn), m.annualReturn >= 0 ? 'green' : 'red')}
+        ${stat('相对大盘 Alpha', m.indexAnnualAlpha == null ? pct(m.annualAlpha) : pct(m.indexAnnualAlpha), r.indexBenchmark ? `${escape(r.indexBenchmark.name)} 年化 ${pct(m.indexAnnualReturn)} · IR ${m.indexInformationRatio == null ? '—' : m.indexInformationRatio.toFixed(2)}` : '基准年化 ' + pct(m.benchmarkAnnualReturn), (m.indexAnnualAlpha ?? m.annualAlpha) >= 0 ? 'green' : 'red')}
+        ${stat('相对股票池 Alpha / IR', `${pct(m.annualAlpha)} / ${m.informationRatio.toFixed(2)}`, `Sharpe ${m.sharpe.toFixed(2)} · 日超额胜率 ${pct(m.excessDailyWinRate)}`)}
+        ${stat('最大回撤 / 换手', `${pct(m.maxDrawdown)} / ${m.annualTurnover.toFixed(1)}x`, `超额回撤 ${pct(m.excessMaxDrawdown)} · 均值 RankIC ${m.meanFoldRankIc == null ? '—' : m.meanFoldRankIc.toFixed(4)}`)}
+      </div>
+      <div class="legend"><span><i></i>AI 组合净值</span><span><i class="gray"></i>${r.indexBenchmark ? escape(r.indexBenchmark.name) + '（真实大盘指数）' : '股票池等权基准'}</span></div>
+      <canvas id="portfolio-nav-chart" class="chart" aria-label="组合净值与基准曲线"></canvas>
+      <h3>分年度样本外收益拆分</h3>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>年份</th><th>交易日</th><th>组合收益</th><th>基准收益</th><th>超额 Alpha</th></tr></thead>
+          <tbody>${r.yearly.map(y => `<tr><td>${escape(y.year)}</td><td>${y.days}</td><td class="${y.portfolioReturn >= 0 ? 'green' : 'red'}">${pct(y.portfolioReturn)}</td><td>${pct(y.benchmarkReturn)}</td><td class="${y.excessReturn >= 0 ? 'green' : 'red'}"><strong>${pct(y.excessReturn)}</strong></td></tr>`).join('')}</tbody>
+        </table>
+      </div>
+      <h3>最新一期 Top-${r.config.topK} 目标持仓与权重（已同步至模拟盘自动轮动${r.config.fundamentalEnhancedCount ? ` · 含 ${r.config.fundamentalEnhancedCount} 只基本面质量融合` : ''}）</h3>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>排名</th><th>代码</th><th>综合评分</th><th>AI 集成</th><th>基本面质量</th><th>LightGBM</th><th>PyTorch GRU</th><th>20 日波动率</th><th>目标权重</th></tr></thead>
+          <tbody>${r.latestPortfolio.map(x => `<tr><td>#${x.rank}</td><td><strong>${escape(x.symbol)}</strong> <span class="mini-label">${escape(x.ticker)}</span></td><td><strong>${x.ensembleScore.toFixed(1)}</strong></td><td>${(x.aiScore ?? x.ensembleScore).toFixed(1)}</td><td>${x.fundamentalScore == null ? '—' : x.fundamentalScore.toFixed(1)}</td><td>${(x.lgbmPred * 100).toFixed(2)}%</td><td>${x.gruPred == null ? '—' : (x.gruPred * 100).toFixed(2) + '%'}</td><td>${x.vol20 == null ? '—' : (x.vol20 * 100).toFixed(2) + '%'}</td><td><strong>${(x.targetWeight * 100).toFixed(1)}%</strong></td></tr>`).join('')}</tbody>
+        </table>
+      </div>
+      <h3>Walk-Forward 滚动训练窗口明细</h3>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>窗口</th><th>训练截止日</th><th>样本外区间</th><th>训练/测试样本</th><th>集成 RankIC</th><th>LGBM RankIC</th><th>GRU RankIC</th></tr></thead>
+          <tbody>${r.folds.map(f => `<tr><td>Fold ${f.fold}</td><td>${escape(f.trainEnd)}</td><td>${escape(f.testPeriod[0])} ~ ${escape(f.testPeriod[1])}</td><td>${f.trainSamples} / ${f.testSamples}</td><td><strong>${f.ensembleRankIc == null ? '—' : f.ensembleRankIc.toFixed(4)}</strong></td><td>${f.lgbmRankIc == null ? '—' : f.lgbmRankIc.toFixed(4)}</td><td>${f.gruRankIc == null ? '—' : f.gruRankIc.toFixed(4)}</td></tr>`).join('')}</tbody>
+        </table>
+      </div>
+      <p class="footer-note">${escape(r.disclaimer || '')} · 本次耗时 ${r.elapsedSeconds}s · 股票池 ${r.universeSize} 只</p>
+    </section>`;
+  plot($('#portfolio-nav-chart'), r.curve.map(c => ({ date: c.date, equity: c.portfolio * 100, benchmark: (c.index ?? c.benchmark) * 100 })));
+}
+
+function renderAIPredictResult(r) {
+  const dirColor = r.direction === 'up' ? 'green' : r.direction === 'down' ? 'red' : '';
+  const k = r.kronos;
+  const l = r.lgbm;
+  $('#ai-predict-result').innerHTML = `
+    <section class="panel">
+      <div class="panel-head">
+        <h2>${escape(r.market)}:${escape(r.symbol)} · AI 融合预测结果</h2>
+        <span class="badge ${r.direction === 'up' ? 'confirmed' : r.direction === 'down' ? 'failed' : 'pending'}">${escape(r.label)}</span>
+      </div>
+      <div class="stats">
+        ${stat('融合评分', r.score.toFixed(1) + ' / 100', `模式 ${r.mode} · 权重 LGBM ${r.weights.lgbm} / Kronos ${r.weights.kronos}`, dirColor)}
+        ${stat(`融合预测 ${r.horizon} 日收益`, pct(r.fusedReturn), '加权融合预期收益', dirColor)}
+        ${stat('LightGBM Alpha158', l ? pct(l.expectedReturn) : '未参与', l ? `评分 ${l.score} · 158 维因子` : '需训练或日线≥65')}
+        ${stat('Kronos-small K线', k ? pct(k.expectedReturn) : '未参与', k ? `评分 ${k.score} · 终值 ${money(k.predictedClose)} (${k.device})` : '未启用')}
+      </div>
+      ${r.warnings?.length ? `<div class="notice warn">${r.warnings.map(escape).join('；')}</div>` : ''}
+      ${k?.path?.length ? `
+        <h3>Kronos-small 未来 ${k.horizon} 个交易日预测路径（基准收盘 ${money(k.lastClose)} · ${escape(k.lastDate)}）</h3>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>预测日期</th><th>预测开盘</th><th>预测最高</th><th>预测最低</th><th>预测收盘</th><th>相对基准</th></tr></thead>
+            <tbody>${k.path.map(p => {
+              const chg = k.lastClose ? (p.close / k.lastClose - 1) : 0;
+              return `<tr><td>${escape(p.date)}</td><td>${money(p.open)}</td><td>${money(p.high)}</td><td>${money(p.low)}</td><td><strong>${money(p.close)}</strong></td><td class="${chg >= 0 ? 'green' : 'red'}">${pct(chg)}</td></tr>`;
+            }).join('')}</tbody>
+          </table>
+        </div>
+      ` : ''}
+      ${l?.topFactorValues?.length ? `
+        <h3>LightGBM 关键 Alpha158 因子当前值</h3>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>因子名</th><th>当前值</th><th>模型增益占比</th></tr></thead>
+            <tbody>${l.topFactorValues.map(f => `<tr><td><code>${escape(f.name)}</code></td><td>${f.value == null ? '—' : f.value}</td><td>${(f.gainShare * 100).toFixed(2)}%</td></tr>`).join('')}</tbody>
+          </table>
+        </div>
+      ` : ''}
+      <p class="footer-note">${escape(r.disclaimer || '')}</p>
+    </section>`;
+}

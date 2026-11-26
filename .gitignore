@@ -1,0 +1,11 @@
+runtime/
+__pycache__/
+*.pyc
+.env
+.DS_Store
+.vendor/
+.venv-ai/
+verification/
+*.security.json
+*.key
+*.qlenc

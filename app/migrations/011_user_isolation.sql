@@ -1,0 +1,22 @@
+BEGIN IMMEDIATE;
+CREATE UNIQUE INDEX IF NOT EXISTS users_independent_workspace ON users(tenant_id);
+CREATE TRIGGER IF NOT EXISTS isolate_projects_insert BEFORE INSERT ON projects WHEN NOT EXISTS(SELECT 1 FROM users WHERE id=NEW.user_id AND tenant_id=NEW.tenant_id) BEGIN SELECT RAISE(ABORT,'cross-workspace relationship rejected'); END;
+CREATE TRIGGER IF NOT EXISTS isolate_projects_update BEFORE UPDATE ON projects WHEN NOT EXISTS(SELECT 1 FROM users WHERE id=NEW.user_id AND tenant_id=NEW.tenant_id) BEGIN SELECT RAISE(ABORT,'cross-workspace relationship rejected'); END;
+CREATE TRIGGER IF NOT EXISTS isolate_backtests_insert BEFORE INSERT ON backtests WHEN NOT EXISTS(SELECT 1 FROM datasets WHERE id=NEW.dataset_id AND tenant_id=NEW.tenant_id) BEGIN SELECT RAISE(ABORT,'cross-workspace relationship rejected'); END;
+CREATE TRIGGER IF NOT EXISTS isolate_backtests_update BEFORE UPDATE ON backtests WHEN NOT EXISTS(SELECT 1 FROM datasets WHERE id=NEW.dataset_id AND tenant_id=NEW.tenant_id) BEGIN SELECT RAISE(ABORT,'cross-workspace relationship rejected'); END;
+CREATE TRIGGER IF NOT EXISTS isolate_paper_orders_insert BEFORE INSERT ON paper_orders WHEN NOT EXISTS(SELECT 1 FROM paper_accounts WHERE id=NEW.account_id AND tenant_id=NEW.tenant_id) OR NOT EXISTS(SELECT 1 FROM datasets WHERE id=NEW.dataset_id AND tenant_id=NEW.tenant_id) BEGIN SELECT RAISE(ABORT,'cross-workspace relationship rejected'); END;
+CREATE TRIGGER IF NOT EXISTS isolate_paper_orders_update BEFORE UPDATE ON paper_orders WHEN NOT EXISTS(SELECT 1 FROM paper_accounts WHERE id=NEW.account_id AND tenant_id=NEW.tenant_id) OR NOT EXISTS(SELECT 1 FROM datasets WHERE id=NEW.dataset_id AND tenant_id=NEW.tenant_id) BEGIN SELECT RAISE(ABORT,'cross-workspace relationship rejected'); END;
+CREATE TRIGGER IF NOT EXISTS isolate_paper_autopilot_insert BEFORE INSERT ON paper_autopilot WHEN NOT EXISTS(SELECT 1 FROM paper_accounts WHERE id=NEW.account_id AND tenant_id=NEW.tenant_id) BEGIN SELECT RAISE(ABORT,'cross-workspace relationship rejected'); END;
+CREATE TRIGGER IF NOT EXISTS isolate_paper_autopilot_update BEFORE UPDATE ON paper_autopilot WHEN NOT EXISTS(SELECT 1 FROM paper_accounts WHERE id=NEW.account_id AND tenant_id=NEW.tenant_id) BEGIN SELECT RAISE(ABORT,'cross-workspace relationship rejected'); END;
+CREATE TRIGGER IF NOT EXISTS isolate_paper_cash_pending_insert BEFORE INSERT ON paper_cash_pending WHEN NOT EXISTS(SELECT 1 FROM paper_orders WHERE id=NEW.order_id AND account_id=NEW.account_id) BEGIN SELECT RAISE(ABORT,'cross-workspace relationship rejected'); END;
+CREATE TRIGGER IF NOT EXISTS isolate_paper_cash_pending_update BEFORE UPDATE ON paper_cash_pending WHEN NOT EXISTS(SELECT 1 FROM paper_orders WHERE id=NEW.order_id AND account_id=NEW.account_id) BEGIN SELECT RAISE(ABORT,'cross-workspace relationship rejected'); END;
+CREATE TRIGGER IF NOT EXISTS immutable_users_workspace BEFORE UPDATE OF tenant_id ON users WHEN NEW.tenant_id<>OLD.tenant_id BEGIN SELECT RAISE(ABORT,'workspace ownership is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS immutable_projects_workspace BEFORE UPDATE OF tenant_id ON projects WHEN NEW.tenant_id<>OLD.tenant_id BEGIN SELECT RAISE(ABORT,'workspace ownership is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS immutable_datasets_workspace BEFORE UPDATE OF tenant_id ON datasets WHEN NEW.tenant_id<>OLD.tenant_id BEGIN SELECT RAISE(ABORT,'workspace ownership is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS immutable_backtests_workspace BEFORE UPDATE OF tenant_id ON backtests WHEN NEW.tenant_id<>OLD.tenant_id BEGIN SELECT RAISE(ABORT,'workspace ownership is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS immutable_paper_accounts_workspace BEFORE UPDATE OF tenant_id ON paper_accounts WHEN NEW.tenant_id<>OLD.tenant_id BEGIN SELECT RAISE(ABORT,'workspace ownership is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS immutable_paper_orders_workspace BEFORE UPDATE OF tenant_id ON paper_orders WHEN NEW.tenant_id<>OLD.tenant_id BEGIN SELECT RAISE(ABORT,'workspace ownership is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS immutable_paper_autopilot_workspace BEFORE UPDATE OF tenant_id ON paper_autopilot WHEN NEW.tenant_id<>OLD.tenant_id BEGIN SELECT RAISE(ABORT,'workspace ownership is immutable'); END;
+PRAGMA user_version=11;
+COMMIT;
+

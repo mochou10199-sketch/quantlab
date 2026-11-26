@@ -1,0 +1,388 @@
+"""LightGBM + Qlib Alpha158 cross-sectional return prediction model per market (CN/HK/US).
+
+Fetches real public daily OHLCV history (Yahoo Finance / Sina Finance) for liquid
+representative stocks in each market, computes 158 strictly causal Alpha158 factors,
+trains LightGBM with strict chronological out-of-sample split (with horizon embargo),
+and persists model + OOS validation metrics under runtime/ai_models/.
+"""
+import ctypes
+import json
+import math
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+try:
+    import torch as _torch
+    _omp = Path(_torch.__file__).parent / 'lib' / 'libomp.dylib'
+    if _omp.exists():
+        ctypes.CDLL(str(_omp))
+except Exception:
+    pass
+
+import lightgbm as lgb
+import numpy as np
+import pandas as pd
+
+from features import FEATURE_NAMES, alpha158, bars_frame
+
+ROOT = Path(__file__).resolve().parent.parent
+MODEL_DIR = ROOT / 'runtime' / 'ai_models'
+
+# Representative liquid stocks per market (CSI 300 / HSI / S&P 500 core) for real-data training & cross-sectional ranking.
+MARKET_BENCHMARK = {
+    'CN': ('000300.SS', '沪深 300'),
+    'HK': ('^HSI', '恒生指数'),
+    'US': ('^GSPC', '标普 500'),
+}
+
+MARKET_UNIVERSE = {
+    'CN': [
+        '600519.SS', '601318.SS', '600036.SS', '601166.SS', '600276.SS',
+        '600900.SS', '601012.SS', '600030.SS', '601899.SS', '600887.SS',
+        '601398.SS', '600028.SS', '601857.SS', '600309.SS', '603259.SS',
+        '600000.SS', '600016.SS', '600019.SS', '600029.SS', '600031.SS',
+        '600048.SS', '600050.SS', '600104.SS', '600196.SS', '600346.SS',
+        '600406.SS', '600436.SS', '600438.SS', '600547.SS', '600585.SS',
+        '600660.SS', '600690.SS', '600809.SS', '600893.SS', '600941.SS',
+        '601088.SS', '601138.SS', '601211.SS', '601225.SS', '601288.SS',
+        '601328.SS', '601601.SS', '601628.SS', '601668.SS', '601688.SS',
+        '601766.SS', '601816.SS', '601888.SS', '601919.SS', '601988.SS',
+        '603288.SS', '603501.SS', '603986.SS', '688981.SS', '688111.SS',
+        '000858.SZ', '000333.SZ', '002594.SZ', '300750.SZ', '000001.SZ',
+        '002415.SZ', '300059.SZ', '000651.SZ', '002475.SZ', '000002.SZ',
+        '002714.SZ', '300015.SZ', '002352.SZ', '000568.SZ', '300124.SZ',
+        '000063.SZ', '000100.SZ', '000661.SZ', '000725.SZ', '002027.SZ',
+        '002230.SZ', '002304.SZ', '002371.SZ', '300274.SZ', '300760.SZ',
+    ],
+    'HK': [
+        '0700.HK', '9988.HK', '3690.HK', '0941.HK', '1299.HK',
+        '0005.HK', '0388.HK', '1810.HK', '9618.HK', '9999.HK',
+        '1211.HK', '2318.HK', '0939.HK', '1398.HK', '3988.HK',
+        '0883.HK', '0857.HK', '2020.HK', '0027.HK', '0016.HK',
+        '0001.HK', '0669.HK', '2382.HK', '9888.HK', '2015.HK',
+        '0002.HK', '0003.HK', '0006.HK', '0011.HK', '0012.HK',
+        '0017.HK', '0066.HK', '0175.HK', '0241.HK', '0267.HK',
+        '0288.HK', '0291.HK', '0386.HK', '0688.HK', '0762.HK',
+        '0823.HK', '0960.HK', '0968.HK', '0981.HK', '0992.HK',
+        '1024.HK', '1038.HK', '1044.HK', '1093.HK', '1109.HK',
+        '1113.HK', '1177.HK', '1876.HK', '1928.HK', '2269.HK',
+        '2313.HK', '2319.HK', '2331.HK', '2388.HK', '2628.HK',
+    ],
+    'US': [
+        'AAPL', 'MSFT', 'NVDA', 'GOOGL', 'AMZN',
+        'META', 'TSLA', 'BRK-B', 'AVGO', 'JPM',
+        'LLY', 'V', 'UNH', 'XOM', 'MA',
+        'JNJ', 'PG', 'HD', 'COST', 'ABBV',
+        'MRK', 'CRM', 'AMD', 'NFLX', 'PEP',
+        'KO', 'ADBE', 'CSCO', 'WMT', 'BAC',
+        'ORCL', 'ACN', 'TMO', 'MCD', 'ABT',
+        'DHR', 'LIN', 'WFC', 'INTC', 'QCOM',
+        'TXN', 'INTU', 'AMAT', 'NOW', 'ISRG',
+        'GE', 'CAT', 'RTX', 'HON', 'UNP',
+        'IBM', 'GS', 'MS', 'BLK', 'SCHW',
+        'AXP', 'SPGI', 'C', 'AMGN', 'GILD',
+        'VRTX', 'REGN', 'BMY', 'SYK', 'BSX',
+        'LOW', 'NKE', 'SBUX', 'TGT', 'BKNG',
+        'CVX', 'COP', 'SLB', 'NEE', 'DUK',
+        'DIS', 'CMCSA', 'TMUS', 'VZ', 'T',
+    ],
+}
+
+
+def _fetch_yahoo_bars(ticker, range_str='5y', timeout=15):
+    url = (
+        'https://query1.finance.yahoo.com/v8/finance/chart/'
+        + urllib.parse.quote(ticker, safe='')
+        + f'?interval=1d&range={range_str}'
+    )
+    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 QuantLab-AI/1.0'})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode('utf-8'))
+    result = data['chart']['result'][0]
+    ts = result.get('timestamp') or []
+    ind = result['indicators']['quote'][0]
+    bars = []
+    for i, t in enumerate(ts):
+        o, h, l, c, v = (ind.get(k, [None] * len(ts))[i] for k in ('open', 'high', 'low', 'close', 'volume'))
+        if None in (o, h, l, c, v):
+            continue
+        o, h, l, c, v = float(o), float(h), float(l), float(c), float(v)
+        if min(o, h, l, c) <= 0 or v < 0 or h < max(o, c) or l > min(o, c):
+            continue
+        day = datetime.fromtimestamp(t, timezone.utc).date().isoformat()
+        bars.append({'date': day, 'open': o, 'high': h, 'low': l, 'close': c, 'volume': v})
+    return bars
+
+
+def _spearman(a, b):
+    if len(a) < 5:
+        return None
+    sa = pd.Series(a).rank()
+    sb = pd.Series(b).rank()
+    val = sa.corr(sb)
+    return float(val) if pd.notna(val) and math.isfinite(val) else None
+
+
+def _pearson(a, b):
+    if len(a) < 5:
+        return None
+    val = pd.Series(a).corr(pd.Series(b))
+    return float(val) if pd.notna(val) and math.isfinite(val) else None
+
+
+class LGBMAlphaEngine:
+    def __init__(self, model_dir=MODEL_DIR):
+        self.model_dir = Path(model_dir)
+        self.model_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._boosters = {}
+        self._meta = {}
+        self.train_state = {'running': False, 'market': None, 'stage': 'idle', 'progress': 0, 'total': 0, 'error': None, 'updatedAt': None}
+        self._load_existing()
+
+    def _model_path(self, market):
+        return self.model_dir / f'lgbm_alpha158_{market.upper()}.txt'
+
+    def _meta_path(self, market):
+        return self.model_dir / f'lgbm_alpha158_{market.upper()}.meta.json'
+
+    def _load_existing(self):
+        for m in ('CN', 'HK', 'US'):
+            mp = self._model_path(m)
+            jp = self._meta_path(m)
+            if mp.exists() and jp.exists():
+                try:
+                    self._boosters[m] = lgb.Booster(model_file=str(mp))
+                    self._meta[m] = json.loads(jp.read_text(encoding='utf-8'))
+                except Exception:
+                    pass
+
+    def status(self):
+        markets = {}
+        for m in ('CN', 'HK', 'US'):
+            meta = self._meta.get(m)
+            markets[m] = {
+                'trained': m in self._boosters,
+                'meta': meta,
+            }
+        return {
+            'featureCount': len(FEATURE_NAMES),
+            'featureSet': 'Alpha158 (Microsoft Qlib definition)',
+            'markets': markets,
+            'training': dict(self.train_state),
+        }
+
+    def train_market(self, market, horizon=5, extra_datasets=None, progress_cb=None):
+        """Fetch real public daily bars, build Alpha158 dataset, train LightGBM with strict OOS split."""
+        market = market.upper()
+        if market not in MARKET_UNIVERSE:
+            raise ValueError('市场必须为 CN、HK 或 US')
+        tickers = list(MARKET_UNIVERSE[market])
+        frames = []
+        used_tickers = []
+        total = len(tickers) + (len(extra_datasets) if extra_datasets else 0)
+        done = 0
+
+        def _report(stage):
+            if progress_cb:
+                progress_cb(stage, done, total)
+
+        for ticker in tickers:
+            _report(f'拉取 {market} 真实行情：{ticker}')
+            try:
+                bars = _fetch_yahoo_bars(ticker, range_str='5y')
+                if len(bars) >= 120:
+                    df = bars_frame(bars)
+                    feats = alpha158(df)
+                    # Strictly forward label: future `horizon`-day return from close[t] to close[t+horizon]
+                    fwd = df['close'].shift(-horizon) / df['close'] - 1.0
+                    feats['__label__'] = fwd.clip(-0.35, 0.35)
+                    feats['__symbol__'] = ticker
+                    feats['__date__'] = df.index
+                    # Drop warmup rows (first 60) and rows without future label
+                    valid = feats.iloc[60:].dropna(subset=['__label__'])
+                    if len(valid) >= 40:
+                        frames.append(valid)
+                        used_tickers.append(ticker)
+            except Exception:
+                pass
+            done += 1
+            time.sleep(0.15)
+
+        if extra_datasets:
+            for sym, bars in extra_datasets:
+                _report(f'合并工作区数据集：{sym}')
+                try:
+                    if len(bars) >= 120:
+                        df = bars_frame(bars)
+                        feats = alpha158(df)
+                        fwd = df['close'].shift(-horizon) / df['close'] - 1.0
+                        feats['__label__'] = fwd.clip(-0.35, 0.35)
+                        feats['__symbol__'] = sym
+                        feats['__date__'] = df.index
+                        valid = feats.iloc[60:].dropna(subset=['__label__'])
+                        if len(valid) >= 40:
+                            frames.append(valid)
+                            used_tickers.append(sym)
+                except Exception:
+                    pass
+                done += 1
+
+        if len(frames) < 3:
+            raise RuntimeError(f'{market} 可用真实训练股票不足（仅 {len(frames)} 只），请检查网络后重试')
+
+        _report(f'训练 {market} LightGBM (Alpha158)...')
+        all_df = pd.concat(frames, ignore_index=True)
+        all_df = all_df.sort_values('__date__').reset_index(drop=True)
+        unique_dates = np.sort(all_df['__date__'].unique())
+        split_idx = int(len(unique_dates) * 0.8)
+        embargo_idx = max(1, split_idx - horizon)
+        train_cutoff = unique_dates[embargo_idx]
+        val_start = unique_dates[split_idx]
+
+        train_df = all_df[all_df['__date__'] <= train_cutoff]
+        val_df = all_df[all_df['__date__'] >= val_start]
+
+        X_train = train_df[FEATURE_NAMES].values.astype(np.float32)
+        y_train = train_df['__label__'].values.astype(np.float32)
+        X_val = val_df[FEATURE_NAMES].values.astype(np.float32)
+        y_val = val_df['__label__'].values.astype(np.float32)
+
+        dtrain = lgb.Dataset(X_train, label=y_train, feature_name=FEATURE_NAMES)
+        dval = lgb.Dataset(X_val, label=y_val, feature_name=FEATURE_NAMES, reference=dtrain)
+
+        params = {
+            'objective': 'regression',
+            'metric': 'l2',
+            'learning_rate': 0.03,
+            'num_leaves': 31,
+            'max_depth': 6,
+            'min_data_in_leaf': 50,
+            'feature_fraction': 0.7,
+            'bagging_fraction': 0.8,
+            'bagging_freq': 5,
+            'lambda_l1': 1.0,
+            'lambda_l2': 5.0,
+            'verbose': -1,
+            'seed': 42,
+            'n_jobs': 4,
+        }
+        booster = lgb.train(
+            params,
+            dtrain,
+            num_boost_round=400,
+            valid_sets=[dval],
+            callbacks=[lgb.early_stopping(stopping_rounds=40, verbose=False)],
+        )
+
+        val_pred = booster.predict(X_val, num_iteration=booster.best_iteration)
+        ic = _pearson(val_pred, y_val)
+        rank_ic = _spearman(val_pred, y_val)
+        dir_acc = float(np.mean((val_pred > 0) == (y_val > 0)))
+
+        # Cross-sectional daily RankIC (standard Qlib evaluation metric)
+        val_eval = pd.DataFrame({'date': val_df['__date__'].values, 'pred': val_pred, 'y': y_val})
+        daily_ics = []
+        top_rets, bot_rets = [], []
+        for _, grp in val_eval.groupby('date'):
+            if len(grp) >= 6:
+                c = _spearman(grp['pred'].values, grp['y'].values)
+                if c is not None:
+                    daily_ics.append(c)
+                k = max(1, len(grp) // 5)
+                top_rets.append(float(grp.nlargest(k, 'pred')['y'].mean()))
+                bot_rets.append(float(grp.nsmallest(k, 'pred')['y'].mean()))
+        mean_daily_rank_ic = float(np.mean(daily_ics)) if daily_ics else rank_ic
+        icir = (
+            float(np.mean(daily_ics) / (np.std(daily_ics) + 1e-12))
+            if len(daily_ics) >= 5 else None
+        )
+        top_minus_bot = float(np.mean(top_rets) - np.mean(bot_rets)) if top_rets else None
+
+        gains = booster.feature_importance(importance_type='gain')
+        top_idx = np.argsort(gains)[::-1][:12]
+        total_gain = float(np.sum(gains)) + 1e-12
+        top_features = [
+            {'name': FEATURE_NAMES[i], 'gainShare': round(float(gains[i] / total_gain), 4)}
+            for i in top_idx if gains[i] > 0
+        ]
+
+        meta = {
+            'market': market,
+            'horizon': horizon,
+            'trainedAt': datetime.now(timezone.utc).isoformat(),
+            'symbols': used_tickers,
+            'symbolCount': len(used_tickers),
+            'trainSamples': int(len(train_df)),
+            'valSamples': int(len(val_df)),
+            'trainPeriod': [str(pd.Timestamp(train_df['__date__'].min()).date()), str(pd.Timestamp(train_cutoff).date())],
+            'valPeriod': [str(pd.Timestamp(val_start).date()), str(pd.Timestamp(val_df['__date__'].max()).date())],
+            'bestIteration': int(booster.best_iteration or 0),
+            'oosMetrics': {
+                'ic': round(ic, 4) if ic is not None else None,
+                'rankIc': round(rank_ic, 4) if rank_ic is not None else None,
+                'dailyRankIc': round(mean_daily_rank_ic, 4) if mean_daily_rank_ic is not None else None,
+                'rankIcir': round(icir, 4) if icir is not None else None,
+                'directionalAccuracy': round(dir_acc, 4),
+                'topMinusBottomReturn': round(top_minus_bot, 5) if top_minus_bot is not None else None,
+            },
+            'topFeatures': top_features,
+            'note': '严格按时间切分（前80%训练并留出5日隔离期，后20%样本外验证）；历史样本外指标不保证未来实盘收益。',
+        }
+
+        mp = self._model_path(market)
+        jp = self._meta_path(market)
+        booster.save_model(str(mp))
+        jp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding='utf-8')
+        with self._lock:
+            self._boosters[market] = booster
+            self._meta[market] = meta
+        return meta
+
+    def predict_series(self, market, bars):
+        """Vectorized strictly causal Alpha158 + LightGBM prediction for every bar index."""
+        market = market.upper()
+        with self._lock:
+            booster = self._boosters.get(market)
+            meta = self._meta.get(market)
+        if booster is None:
+            return None, None, None
+        df = bars_frame(bars)
+        feats = alpha158(df)
+        X = feats[FEATURE_NAMES].values.astype(np.float32)
+        preds = booster.predict(X, num_iteration=booster.best_iteration)
+        return preds, feats, meta
+
+    def predict_latest(self, market, bars):
+        if len(bars) < 65:
+            raise ValueError('LightGBM Alpha158 推理至少需要 65 根历史日线（用于 60 日滚动因子预热）')
+        preds, feats, meta = self.predict_series(market, bars)
+        if preds is None:
+            return None
+        pred_ret = float(preds[-1])
+        pred_ret = max(-0.35, min(0.35, pred_ret))
+        score = max(0.0, min(100.0, 50.0 + math.tanh(pred_ret / 0.04) * 45.0))
+        latest_row = feats.iloc[-1]
+        top_signals = []
+        for item in (meta.get('topFeatures') or [])[:8]:
+            fname = item['name']
+            val = latest_row.get(fname)
+            top_signals.append({
+                'name': fname,
+                'value': round(float(val), 4) if pd.notna(val) and math.isfinite(float(val)) else None,
+                'gainShare': item['gainShare'],
+            })
+        return {
+            'model': f'LightGBM-Alpha158-{market.upper()}',
+            'horizon': meta.get('horizon', 5),
+            'expectedReturn': round(pred_ret, 6),
+            'score': round(score, 2),
+            'trainedAt': meta.get('trainedAt'),
+            'oosMetrics': meta.get('oosMetrics'),
+            'topFactorValues': top_signals,
+        }

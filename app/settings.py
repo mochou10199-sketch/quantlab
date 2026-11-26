@@ -1,0 +1,6 @@
+"""Shared runtime targets. Provider timestamps and delays remain independent."""
+QUOTE_INTERVAL_SECONDS = 1
+QUOTE_HTTP_TIMEOUT_SECONDS = 2.0
+QUOTE_HTTP_ATTEMPTS = 1
+QUOTE_REQUEST_MIN_INTERVAL_SECONDS = 0.1
+QUOTE_HTTP_WORKERS = 8

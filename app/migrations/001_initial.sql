@@ -1,0 +1,12 @@
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, tenant_id TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), csrf TEXT NOT NULL, expires_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, user_id TEXT NOT NULL REFERENCES users(id), idea TEXT NOT NULL, source_version TEXT NOT NULL, idempotency_key TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('draft','queued','running','waiting_confirmation','succeeded','failed')), current_version_id TEXT, prompt_version TEXT NOT NULL, generator TEXT NOT NULL, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(tenant_id,user_id,idempotency_key));
+CREATE INDEX IF NOT EXISTS projects_tenant_updated ON projects(tenant_id, updated_at);
+CREATE INDEX IF NOT EXISTS projects_status_updated ON projects(status, updated_at);
+CREATE TABLE IF NOT EXISTS project_versions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), source_version TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS checklist_items (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), direction TEXT NOT NULL CHECK(direction IN ('strategy','execution','data')), kind TEXT NOT NULL CHECK(kind IN ('question','assumption','out_of_scope')), title TEXT NOT NULL, reason TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','confirmed','deferred')), source_scenario_id TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS checklist_project_direction ON checklist_items(project_id, direction);
+CREATE TABLE IF NOT EXISTS audit_events (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), event_type TEXT NOT NULL CHECK(event_type IN ('project_created','status_changed','checklist_updated','manual_takeover')), actor_id TEXT, occurred_at TEXT NOT NULL, detail TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS audit_project_time ON audit_events(project_id, occurred_at);
+PRAGMA user_version = 1;

@@ -1,0 +1,41 @@
+"用例ID","标题","类型","优先级","前置条件","步骤","预期结果","证据","需求","功能","接口","任务"
+"TEST-001","正常创建项目并进入待确认状态","接口测试","P0","测试环境已部署指定版本且项目编排服务、任务队列与项目仓储可用。
+使用未被其他用例占用的租户和唯一 idempotencyKey。","准备符合契约的请求体，包含 idea、idempotencyKey 与 sourceVersion，并记录 request_id。
+调用 POST /api/projects，断言 HTTP 状态为 202 且响应包含 projectId、status 与 requestId。
+使用返回的 projectId 轮询 GET /api/projects/{projectId}，直到 status 进入 waiting_confirmation 或 succeeded。","请求只创建一个项目版本，状态按状态机从 queued/running 进入 waiting_confirmation 或 succeeded，响应不包含未定义字段。","保存请求体脱敏副本、响应体、状态变化时间线和服务端日志中的 request_id。","AC-001","FEAT-001, FEAT-004, FEAT-006","API-001","TASK-001, TASK-004, TASK-005, TASK-006, TASK-009, TASK-011"
+"TEST-002","重复幂等键不重复创建项目","接口测试","P0","测试环境已部署指定版本且项目编排服务可用。
+已存在一个使用 idempotencyKey 创建成功的项目。","使用与已存在项目相同的 idempotencyKey 和相同请求体再次调用 POST /api/projects。
+记录第二次响应的 projectId 与 status。
+查询项目仓储中该 idempotencyKey 对应的项目数量。","第二次请求返回原 projectId 与相同状态，项目仓储中该幂等键只对应一个项目版本，不重复调用模型。","保存两次请求体、两次响应体、项目仓储查询结果与模型调用次数日志。","AC-001","FEAT-001","API-001","TASK-001"
+"TEST-003","非法输入返回字段级错误","接口测试","P0","测试环境已部署指定版本且项目编排服务可用。
+已准备包含缺失字段、超长字段与非法枚举的测试数据集。","提交缺少 idea 的请求体，断言返回 400 且错误包含字段路径 idea。
+提交 sourceVersion 格式不符合契约的请求体，断言返回 400 且错误包含字段路径 sourceVersion。
+提交 direction 取值不在 strategy、execution、data、all 内的查询请求，断言返回 400 且错误包含字段路径 direction。","所有非法输入均返回 400，错误结构包含字段路径、修复提示与 requestId，服务端不创建项目也不写入清单。","保存三次请求体、三次响应体与项目仓储中项目数量不变的查询结果。","AC-001","FEAT-001","API-001","TASK-001"
+"TEST-004","未认证与越权访问被拒绝","安全测试","P0","测试环境已部署指定版本且认证与授权中间件可用。
+已准备租户 A 与租户 B 的测试凭证及各自项目。","使用无令牌请求调用 GET /api/projects/{projectId}，断言返回 401。
+使用租户 A 的令牌访问租户 B 的 projectId，断言返回 403 或 404。
+检查两次响应体，确认不包含租户 B 的项目字段或资源存在性信息。","未认证返回 401，越权返回 403 或 404，响应体不泄露资源存在性，审计事件记录访问尝试。","保存两次请求头、响应体、状态码与审计事件查询结果。","AC-001","FEAT-001","API-001","TASK-001"
+"TEST-005","清单生成服务输出结构校验","集成测试","P0","测试环境已部署指定版本且待确认清单生成服务与项目仓储可用。
+已准备一个处于 running 状态的项目版本。","触发清单生成服务，传入项目版本与客户原始想法。
+调用 GET /api/projects/{projectId}/checklist，断言 items 中每项包含 direction、title、status 与 sourceScenarioId。
+校验 direction 取值仅为 strategy、execution、data，status 取值仅为 pending、confirmed、deferred。","清单结构符合 ChecklistItem 契约，所有未知信息标注为 pending，不包含编造的客户、金额、日期、负责人、进度、外部数据或接口状态。","保存清单响应体、JSON Schema 校验结果与全文检索无编造字段的检查记录。","AC-002, AC-003, AC-004, AC-005, AC-001","FEAT-002, FEAT-003, FEAT-005, FEAT-008, FEAT-004, FEAT-006","API-003","TASK-002, TASK-003, TASK-012, TASK-007, TASK-008"
+"TEST-006","模型输出非法时进入失败并保留检查点","故障注入测试","P0","测试环境已部署指定版本且模型替身可返回非法 JSON 或超时。
+已准备一个处于 running 状态的项目版本与检查点存储。","配置模型替身返回不符合 JSON Schema 的输出，触发清单生成服务。
+观察项目状态是否进入 failed，并检查是否保留输入与检查点。
+调用 GET /api/projects/{projectId}/checklist，断言不返回未验证产物。","模型输出非法时重试耗尽后进入 failed，保留输入与检查点，不写入或展示未验证产物，允许人工接管。","保存模型替身输出、状态变化时间线、检查点查询结果与清单接口响应。","AC-001","FEAT-001","API-001","TASK-001"
+"TEST-007","人工确认门控制状态流转","集成测试","P0","测试环境已部署指定版本且人工确认门与状态机引擎可用。
+已准备一个处于 waiting_confirmation 状态的项目。","在未确认待确认项的情况下尝试触发 confirm 事件，断言状态流转被拒绝并返回 409。
+逐项确认待确认项与假设清单后触发 confirm 事件，断言状态进入 succeeded。
+查询 AuditEvent，断言记录 status_changed 与人工确认操作。","未确认时状态流转被拒绝且不产生副作用，确认后进入 succeeded 并写入审计事件。","保存两次状态流转请求、响应状态码、状态变化时间线与 AuditEvent 查询结果。","AC-001","FEAT-001","API-001","TASK-001"
+"TEST-008","限流触发返回 429 与 Retry-After","安全测试","P1","测试环境已部署指定版本且限流中间件可用。
+已确认当前租户与用户的限流阈值配置。","在单位时间内连续调用 POST /api/projects 超过限流阈值。
+记录超过阈值后的响应状态码与响应头。
+等待 Retry-After 指定时间后再次调用，断言请求被正常处理。","超过限流阈值返回 429 且包含 Retry-After 头，等待后请求恢复正常，不产生未授权项目。","保存请求时间线、响应状态码、Retry-After 头与恢复后的响应体。","AC-001","FEAT-001","API-001","TASK-001"
+"TEST-009","端到端从记录想法到汇总清单","端到端测试","P0","测试环境已部署指定版本且全部服务可用。
+已准备隔离租户、唯一幂等键与模型替身。","调用 POST /api/projects 创建项目并记录 projectId。
+轮询 GET /api/projects/{projectId} 直到 waiting_confirmation，调用 GET /api/projects/{projectId}/checklist 获取三个方向清单。
+逐项确认待确认项后触发 confirm，再次查询清单与项目状态，断言进入 succeeded 且汇总清单包含策略、执行、数据三个方向。","端到端路径完整走通，所有未知信息标注待确认，汇总清单按方向分组且来源场景可追溯。","保存各步骤请求响应、状态变化时间线、清单快照与审计事件查询结果。","AC-006","FEAT-008","API-002","TASK-012"
+"TEST-010","敏感数据脱敏与日志检查","安全测试","P1","测试环境已部署指定版本且脱敏逻辑与日志服务可用。
+已准备包含模拟个人信息的 idea 测试数据。","提交包含模拟个人信息的 idea 创建项目。
+查询 Project.idea 存储值与 AuditEvent，断言敏感字段已脱敏。
+检索服务端日志，断言日志中不包含完整敏感原文。","敏感数据在存储与日志中均已脱敏，审计事件不记录完整原文，项目仍可正常进入待确认状态。","保存脱敏后的存储值、AuditEvent 查询结果与日志检索结果。","AC-005","FEAT-008, FEAT-007","API-003","TASK-012, TASK-010"

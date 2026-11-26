@@ -1,0 +1,21 @@
+{
+  "status": "checks_passed",
+  "scope": "路由唯一性、字段唯一性、主键存在性、JSON 示例及已声明类型/必填字段；未知类型与鉴权原文需技术评审，不等于完整标准认证或真实接口测试。",
+  "issues": [
+    {
+      "path": "API-002.responseExample.checklistSummary",
+      "severity": "warning",
+      "message": "示例字段没有对应的字段契约，请技术评审确认"
+    },
+    {
+      "path": "API-003.response.items",
+      "severity": "warning",
+      "message": "类型 array 尚未明确为可验证类型，已保留原始描述"
+    },
+    {
+      "path": "API-003.response.outOfScopeItems",
+      "severity": "warning",
+      "message": "类型 array 尚未明确为可验证类型，已保留原始描述"
+    }
+  ]
+}

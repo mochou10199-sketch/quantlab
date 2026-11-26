@@ -1,0 +1,3627 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AI量化股市交易系统",
+    "version": "0.5.0",
+    "description": "本地量化研究、历史快照模拟交易与需求评审实施版。原始文档基线保留于 contracts/。 新增公开市场目录、多因素潜力分析及可停止的异步扫描。 默认仅允许真实提供方读取的数据集，报价和研究结果后台自动更新。"
+  },
+  "paths": {
+    "/api/security/status": {
+      "get": {
+        "summary": "已登录工作区的存储保护配置",
+        "description": "返回加密、页 HMAC、密码哈希和加密导出状态，不返回密钥或密钥文件路径。",
+        "responses": {"200": {"description": "保护配置", "content": {"application/json": {"schema": {"type": "object"}}}}, "401": {"description": "未登录"}}
+      }
+    },
+    "/api/security/drafts": {
+      "get": {
+        "summary": "读取当前租户的加密存储草稿",
+        "responses": {"200": {"description": "租户草稿映射", "content": {"application/json": {"schema": {"type": "object", "properties": {"drafts": {"type": "object", "additionalProperties": {"type": "string"}}}}}}}, "401": {"description": "未登录"}}
+      },
+      "post": {
+        "summary": "保存或删除租户草稿",
+        "description": "需会话与 CSRF；value 为 null 时删除。每条至多65536 UTF-8字节，租户总量至多1MiB、500条。",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["key", "value"], "properties": {"key": {"type": "string", "minLength": 1, "maxLength": 250}, "value": {"type": ["string", "null"]}}}}}},
+        "responses": {"200": {"description": "保存成功"}, "400": {"description": "内容无效"}, "401": {"description": "未登录"}, "403": {"description": "CSRF错误"}, "413": {"description": "配额超限"}}
+      }
+    },
+    "/api/security/export": {
+      "post": {
+        "summary": "将浏览器导出内容包装为加密包",
+        "description": "需会话与 CSRF；不会执行上传的内容。文件名至多200字符，内容至多3,000,000 UTF-8字节，每用户每分钟最多15次。密钥保持本机；恢复需要对应密钥和离线工具。",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["name", "content"], "properties": {"name": {"type": "string", "minLength": 1, "maxLength": 200}, "content": {"type": "string"}}}}}},
+        "responses": {"200": {"description": "加密包", "content": {"application/json": {"schema": {"type": "object", "required": ["format", "keyId", "payload"], "properties": {"format": {"const": "QuantLab-Encrypted-Export-1"}, "keyId": {"type": "string"}, "payload": {"type": "string", "contentEncoding": "base64"}}}}}}, "400": {"description": "内容无效"}, "401": {"description": "未登录"}, "403": {"description": "CSRF错误"}, "429": {"description": "限流"}}
+      }
+    },
+    "/api/performance": {
+      "get": {
+        "summary": "当前租户的本地处理耗时统计",
+        "description": "每类操作最多保留最近500个样本，按成功处理与拒绝/异常分组，提供实际毫秒耗时与P50/P95/P99。HTTP样本包含成功事务提交，不含网络传输或外部行情源延迟。进程重启后清空。不能作为交易所端到端延迟保证。",
+        "responses": {"200": {"description": "本地耗时统计", "content": {"application/json": {"schema": {"type": "object"}}}}, "401": {"description": "未登录"}}
+      }
+    },
+    "/api/paper/accounts/{accountId}/events": {
+      "get": {
+        "summary": "模拟账户变更通知流",
+        "description": "SSE仅推送account变更通知，账户值通过独立认证接口重新获取；按租户和账户隔离。10秒心跳，60秒重新建立连接以再次鉴权。",
+        "parameters": [{"name": "accountId", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "responses": {"200": {"description": "SSE变更流", "content": {"text/event-stream": {"schema": {"type": "string"}}}}, "401": {"description": "未登录"}, "404": {"description": "账户不可访问"}}
+      }
+    },
+    "/api/projects": {
+      "post": {
+        "operationId": "API-001",
+        "summary": "对客户原始想法创建项目并启动需求拆解任务",
+        "description": "鉴权：需认证；按租户隔离项目；角色权限边界待确认，未认证返回 401，无权限返回 403。\n幂等：按租户、用户和 idempotencyKey 去重；相同键返回原任务，不重复调用模型；最终策略待确认。\n超时：同步校验在 2 秒内返回；模型任务异步执行，单阶段超时后进入 failed 或人工接管状态；具体目标待确认。\n重试：仅对网络错误、429 和 5xx 做有限次数指数退避；400、401、403 和结构化校验错误不盲目重试。\n限流：按租户和用户限制创建频率，超过限制返回 429 和 Retry-After；容量阈值待压测确认。\n副作用：创建项目版本和异步任务，写入审计事件；模型调用、通知和持久化副作用必须可追踪并可重放。",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/API-001.request"
+              },
+              "example": {
+                "idea": "我想做一个ai量化股市交易系统",
+                "idempotencyKey": "01J7EXAMPLEIDEMPOTENCY",
+                "sourceVersion": "0.1.0"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "契约定义的成功响应",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/API-001.response"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400：当 idea 缺失、idempotencyKey 缺失或 sourceVersion 格式不符合契约时触发；返回字段级错误、字段路径、修复提示和 requestId\n401/403：当请求未认证或当前角色无权限创建项目时触发；不泄露资源存在性并返回统一错误结构\n409/429/5xx：当 idempotencyKey 冲突、请求频率超限或下游任务队列失败时触发；返回可重试标记、Retry-After 和任务状态查询入口",
+            "x-error-contracts": [
+              {
+                "code": "400",
+                "when": "当 idea 缺失、idempotencyKey 缺失或 sourceVersion 格式不符合契约时触发",
+                "response": "返回字段级错误、字段路径、修复提示和 requestId"
+              },
+              {
+                "code": "401/403",
+                "when": "当请求未认证或当前角色无权限创建项目时触发",
+                "response": "不泄露资源存在性并返回统一错误结构"
+              },
+              {
+                "code": "409/429/5xx",
+                "when": "当 idempotencyKey 冲突、请求频率超限或下游任务队列失败时触发",
+                "response": "返回可重试标记、Retry-After 和任务状态查询入口"
+              }
+            ]
+          }
+        },
+        "x-auth-policy": "需认证；按租户隔离项目；角色权限边界待确认，未认证返回 401，无权限返回 403。",
+        "x-contract-id": "API-001",
+        "security": [
+          {
+            "Session": [],
+            "CSRF": []
+          }
+        ]
+      },
+      "get": {
+        "operationId": "ProjectList",
+        "summary": "当前工作区项目列表",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "projects": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/API-002.response"
+                      }
+                    }
+                  },
+                  "required": [
+                    "projects"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数错误；401 未登录；403 CSRF / Origin / Host；404 无资源或越权；409 冲突；429 限流；500 内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/projects/{projectId}": {
+      "get": {
+        "operationId": "API-002",
+        "summary": "对指定项目查询当前状态、版本与待确认项摘要",
+        "description": "鉴权：需认证；按租户隔离项目；仅项目所属租户可读，未认证返回 401，无权限返回 403。\n幂等：GET 为幂等查询；相同 projectId 与 sourceVersion 返回相同结果；不产生副作用。\n超时：同步查询在 2 秒内返回；超时返回 504 并提示重试；具体目标待确认。\n重试：仅对网络错误、429 和 5xx 做有限次数指数退避；400、401、403 和 404 不盲目重试。\n限流：按租户和用户限制查询频率，超过限制返回 429 和 Retry-After；容量阈值待压测确认。\n副作用：无写入副作用；仅记录访问审计事件。",
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "项目标识，路径参数"
+            }
+          },
+          {
+            "name": "sourceVersion",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "客户端已知版本，用于条件查询"
+            }
+          },
+          {
+            "name": "includeChecklist",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "是否在响应中包含待确认清单摘要"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "契约定义的成功响应",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/API-002.response"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400：当 projectId 缺失或 sourceVersion 格式不符合契约时触发；返回字段级错误、字段路径和 requestId\n401/403：当请求未认证或当前角色无权限读取该项目时触发；不泄露资源存在性并返回统一错误结构\n404/5xx：当项目不存在或项目仓储查询失败时触发；返回可重试标记和任务状态查询入口",
+            "x-error-contracts": [
+              {
+                "code": "400",
+                "when": "当 projectId 缺失或 sourceVersion 格式不符合契约时触发",
+                "response": "返回字段级错误、字段路径和 requestId"
+              },
+              {
+                "code": "401/403",
+                "when": "当请求未认证或当前角色无权限读取该项目时触发",
+                "response": "不泄露资源存在性并返回统一错误结构"
+              },
+              {
+                "code": "404/5xx",
+                "when": "当项目不存在或项目仓储查询失败时触发",
+                "response": "返回可重试标记和任务状态查询入口"
+              }
+            ]
+          }
+        },
+        "x-auth-policy": "需认证；按租户隔离项目；仅项目所属租户可读，未认证返回 401，无权限返回 403。",
+        "x-contract-id": "API-002"
+      }
+    },
+    "/api/projects/{projectId}/checklist": {
+      "get": {
+        "operationId": "API-003",
+        "summary": "对指定项目查询策略、执行与数据三个方向的待确认项、假设与范围外事项清单",
+        "description": "鉴权：需认证；按租户隔离项目；仅项目所属租户可读，未认证返回 401，无权限返回 403。\n幂等：GET 为幂等查询；相同 projectId 与 direction 返回相同结果；不产生副作用。\n超时：同步查询在 2 秒内返回；超时返回 504 并提示重试；具体目标待确认。\n重试：仅对网络错误、429 和 5xx 做有限次数指数退避；400、401、403 和 404 不盲目重试。\n限流：按租户和用户限制查询频率，超过限制返回 429 和 Retry-After；容量阈值待压测确认。\n副作用：无写入副作用；仅记录访问审计事件。",
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "项目标识，路径参数"
+            }
+          },
+          {
+            "name": "direction",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "筛选方向，取值 strategy、execution、data 或 all",
+              "enum": [
+                "all",
+                "strategy",
+                "execution",
+                "data"
+              ]
+            }
+          },
+          {
+            "name": "includeOutOfScope",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "是否包含范围外事项"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "契约定义的成功响应",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/API-003.response"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400：当 projectId 缺失或 direction 取值不在允许集合内时触发；返回字段级错误、字段路径和 requestId\n401/403：当请求未认证或当前角色无权限读取该项目清单时触发；不泄露资源存在性并返回统一错误结构\n404/5xx：当项目不存在或清单生成服务查询失败时触发；返回可重试标记和任务状态查询入口",
+            "x-error-contracts": [
+              {
+                "code": "400",
+                "when": "当 projectId 缺失或 direction 取值不在允许集合内时触发",
+                "response": "返回字段级错误、字段路径和 requestId"
+              },
+              {
+                "code": "401/403",
+                "when": "当请求未认证或当前角色无权限读取该项目清单时触发",
+                "response": "不泄露资源存在性并返回统一错误结构"
+              },
+              {
+                "code": "404/5xx",
+                "when": "当项目不存在或清单生成服务查询失败时触发",
+                "response": "返回可重试标记和任务状态查询入口"
+              }
+            ]
+          }
+        },
+        "x-auth-policy": "需认证；按租户隔离项目；仅项目所属租户可读，未认证返回 401，无权限返回 403。",
+        "x-contract-id": "API-003"
+      }
+    },
+    "/api/auth/register": {
+      "post": {
+        "operationId": "AuthRegister",
+        "summary": "register 本地账户",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionInfo"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数错误；401 未登录；403 CSRF / Origin / Host；404 无资源或越权；409 冲突；429 限流；500 内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Credentials"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/login": {
+      "post": {
+        "operationId": "AuthLogin",
+        "summary": "login 本地账户",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionInfo"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数错误；401 未登录；403 CSRF / Origin / Host；404 无资源或越权；409 冲突；429 限流；500 内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginCredentials"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/me": {
+      "get": {
+        "operationId": "AuthMe",
+        "summary": "查询会话",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionInfo"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数错误；401 未登录；403 CSRF / Origin / Host；404 无资源或越权；409 冲突；429 限流；500 内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/logout": {
+      "post": {
+        "operationId": "AuthLogout",
+        "summary": "销毁当前会话",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数错误；401 未登录；403 CSRF / Origin / Host；404 无资源或越权；409 冲突；429 限流；500 内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Session": [],
+            "CSRF": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/health": {
+      "get": {
+        "operationId": "Health",
+        "summary": "本地健康检查",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string"
+                    },
+                    "mode": {
+                      "type": "string"
+                    },
+                    "modelConfigured": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "status",
+                    "mode",
+                    "modelConfigured"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数错误；401 未登录；403 CSRF / Origin / Host；404 无资源或越权；409 冲突；429 限流；500 内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/api/projects/{projectId}/confirm": {
+      "post": {
+        "operationId": "ProjectConfirm",
+        "summary": "所有条目 confirmed 后完成评审；deferred 阻止完成",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "succeeded"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "status"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数错误；401 未登录；403 CSRF / Origin / Host；404 无资源或越权；409 冲突；429 限流；500 内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Session": [],
+            "CSRF": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/projects/{projectId}/checklist/{itemId}": {
+      "patch": {
+        "operationId": "ChecklistUpdate",
+        "summary": "使用 revision 乐观锁保存决定",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数错误；401 未登录；403 CSRF / Origin / Host；404 无资源或越权；409 冲突；429 限流；500 内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Session": [],
+            "CSRF": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "pending",
+                      "confirmed",
+                      "deferred"
+                    ]
+                  },
+                  "note": {
+                    "type": "string",
+                    "maxLength": 2000
+                  },
+                  "revision": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "status",
+                  "note",
+                  "revision"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "itemId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/projects/{projectId}/audit": {
+      "get": {
+        "operationId": "ProjectAudit",
+        "summary": "不包含原文和决定正文的审计轨迹",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "events": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "project_id": {
+                            "type": "string"
+                          },
+                          "event_type": {
+                            "type": "string"
+                          },
+                          "actor_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "occurred_at": {
+                            "type": "string"
+                          },
+                          "detail": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "project_id",
+                          "event_type",
+                          "actor_id",
+                          "occurred_at",
+                          "detail"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "events"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数错误；401 未登录；403 CSRF / Origin / Host；404 无资源或越权；409 冲突；429 限流；500 内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/projects/{projectId}/export": {
+      "get": {
+        "operationId": "ProjectExport",
+        "summary": "导出项目原文和清单",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "project": {
+                      "$ref": "#/components/schemas/API-002.response"
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ChecklistItem"
+                      }
+                    },
+                    "exportedAt": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "project",
+                    "items",
+                    "exportedAt"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数错误；401 未登录；403 CSRF / Origin / Host；404 无资源或越权；409 冲突；429 限流；500 内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "projectId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/datasets": {
+      "post": {
+        "operationId": "DatasetImport",
+        "summary": "导入 OHLCV 日线",
+        "responses": {
+          "201": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "barCount": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "barCount"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数错误；401 未登录；403 CSRF / Origin / Host；404 无资源或越权；409 冲突；429 限流；500 内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "真实来源模式拒绝未核验的 CSV"
+          }
+        },
+        "security": [
+          {
+            "Session": [],
+            "CSRF": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DatasetCreate"
+              }
+            }
+          }
+        },
+        "deprecated": true,
+        "description": "真实来源模式禁用未经核验的 CSV，默认返回 403。此旧入口仅保留给明确离线测试服务器。"
+      },
+      "get": {
+        "operationId": "DatasetList",
+        "summary": "列出行情数据集",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "datasets": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/DatasetSummary"
+                      }
+                    }
+                  },
+                  "required": [
+                    "datasets"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数错误；401 未登录；403 CSRF / Origin / Host；404 无资源或越权；409 冲突；429 限流；500 内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/datasets/{datasetId}": {
+      "get": {
+        "operationId": "DatasetGet",
+        "summary": "读取日线",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dataset"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数错误；401 未登录；403 CSRF / Origin / Host；404 无资源或越权；409 冲突；429 限流；500 内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "datasetId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/backtests": {
+      "post": {
+        "operationId": "BacktestRun",
+        "summary": "运行并保存日线回测",
+        "responses": {
+          "201": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BacktestResult"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数错误；401 未登录；403 CSRF / Origin / Host；404 无资源或越权；409 冲突；429 限流；500 内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Session": [],
+            "CSRF": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "datasetId": {
+                    "type": "string"
+                  },
+                  "parameters": {
+                    "$ref": "#/components/schemas/BacktestParameters"
+                  }
+                },
+                "required": [
+                  "datasetId"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "BacktestList",
+        "summary": "历史回测摘要",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "backtests": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "symbol": {
+                            "type": "string"
+                          },
+                          "currency": {
+                            "type": "string"
+                          },
+                          "createdAt": {
+                            "type": "string"
+                          },
+                          "parameters": {
+                            "$ref": "#/components/schemas/BacktestParameters"
+                          },
+                          "metrics": {
+                            "$ref": "#/components/schemas/BacktestMetrics"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "symbol",
+                          "currency",
+                          "createdAt",
+                          "parameters",
+                          "metrics"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "backtests"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数错误；401 未登录；403 CSRF / Origin / Host；404 无资源或越权；409 冲突；429 限流；500 内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/backtests/{backtestId}": {
+      "get": {
+        "operationId": "BacktestGet",
+        "summary": "读取完整回测报告",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BacktestResult"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数错误；401 未登录；403 CSRF / Origin / Host；404 无资源或越权；409 冲突；429 限流；500 内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "backtestId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/paper/accounts": {
+      "post": {
+        "operationId": "PaperAccountCreate",
+        "summary": "创建虚拟账户",
+        "responses": {
+          "201": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数错误；401 未登录；403 CSRF / Origin / Host；404 无资源或越权；409 冲突；429 限流；500 内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Session": [],
+            "CSRF": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PaperAccountCreate"
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "PaperAccountList",
+        "summary": "列出虚拟账户",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "accounts": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "currency": {
+                            "type": "string"
+                          },
+                          "initial_cash": {
+                            "type": "number"
+                          },
+                          "cash": {
+                            "type": "number"
+                          },
+                          "created_at": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "name",
+                          "currency",
+                          "initial_cash",
+                          "cash",
+                          "created_at"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "accounts"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数错误；401 未登录；403 CSRF / Origin / Host；404 无资源或越权；409 冲突；429 限流；500 内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/paper/accounts/{accountId}": {
+      "get": {
+        "operationId": "PaperAccountGet",
+        "summary": "虚拟现金、持仓快照估值与订单",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "currency": {
+                      "type": "string"
+                    },
+                    "initial_cash": {
+                      "type": "number"
+                    },
+                    "cash": {
+                      "type": "number"
+                    },
+                    "created_at": {
+                      "type": "string"
+                    },
+                    "positions": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "account_id": {
+                            "type": "string"
+                          },
+                          "symbol": {
+                            "type": "string"
+                          },
+                          "quantity": {
+                            "type": "integer"
+                          },
+                          "cost": {
+                            "type": "number"
+                          },
+                          "markPrice": {
+                            "type": "number"
+                          },
+                          "markDate": {
+                            "type": "string"
+                          },
+                          "marketValue": {
+                            "type": "number"
+                          },
+                          "unrealizedPnl": {
+                            "type": "number"
+                          },
+                          "availableQuantity": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "lockedQuantity": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "quote": {
+                            "type": [
+                              "object",
+                              "null"
+                            ]
+                          },
+                          "valuationMode": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "account_id",
+                          "symbol",
+                          "quantity",
+                          "cost",
+                          "markPrice",
+                          "markDate",
+                          "marketValue",
+                          "unrealizedPnl"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "equity": {
+                      "type": "number"
+                    },
+                    "orders": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "symbol": {
+                            "type": "string"
+                          },
+                          "side": {
+                            "type": "string"
+                          },
+                          "quantity": {
+                            "type": "integer"
+                          },
+                          "price": {
+                            "type": "number"
+                          },
+                          "fee": {
+                            "type": "number"
+                          },
+                          "filled_at": {
+                            "type": "string"
+                          },
+                          "price_date": {
+                            "type": "string"
+                          },
+                          "note": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "symbol",
+                          "side",
+                          "quantity",
+                          "price",
+                          "fee",
+                          "filled_at",
+                          "price_date",
+                          "note"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "unsettledCash": {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    "terminal": {
+                      "type": "object",
+                      "description": "真实模拟账户估值采样、市场和风险指标；历史不补造。",
+                      "properties": {
+                        "market": {"type": ["string", "null"]},
+                        "marketValue": {"type": "number"},
+                        "capitalUsage": {"type": "number"},
+                        "currentDrawdown": {"type": "number"},
+                        "maxRecordedDrawdown": {"type": "number"},
+                        "daySnapshotPnl": {"type": ["number", "null"]},
+                        "dayBaselineAt": {"type": ["string", "null"]},
+                        "snapshotCount": {"type": "integer"},
+                        "currentObservedAt": {"type": "string"},
+                        "historyNote": {"type": "string"},
+                        "history": {"type": "array", "items": {"type": "object"}}
+                      }
+                    },
+                    "pendingSettlements": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "market": {
+                            "type": "string"
+                          },
+                          "amount": {
+                            "type": "number"
+                          },
+                          "settlement_date": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name",
+                    "currency",
+                    "initial_cash",
+                    "cash",
+                    "created_at",
+                    "positions",
+                    "equity",
+                    "orders"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数错误；401 未登录；403 CSRF / Origin / Host；404 无资源或越权；409 冲突；429 限流；500 内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "accountId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/paper/orders": {
+      "post": {
+        "operationId": "PaperOrderFill",
+        "summary": "历史快照手动模拟成交，无真实交易副作用",
+        "responses": {
+          "201": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaperOrderResult"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "400 参数错误；401 未登录；403 CSRF / Origin / Host；404 无资源或越权；409 冲突；429 限流；500 内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "相同幂等键返回原订单",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaperOrderResult"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Session": [],
+            "CSRF": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PaperOrderCreate"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/potential/markets": {
+      "get": {
+        "operationId": "potentialMarkets",
+        "summary": "可选市场、完整目录状态和公开数据源",
+        "security": [
+          {
+            "Session": []
+          }
+        ],
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数非法",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要登录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "跨域、Host 或 CSRF 校验失败",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/potential/stocks": {
+      "get": {
+        "operationId": "potentialStocks",
+        "summary": "股票目录及当前租户最近扫描结果",
+        "security": [
+          {
+            "Session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "market",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "CN",
+                "HK",
+                "US"
+              ]
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 100
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "name",
+                "score",
+                "coverage"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数非法",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要登录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "跨域、Host 或 CSRF 校验失败",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/potential/stocks/{market}/{symbol}": {
+      "get": {
+        "operationId": "potentialDetail",
+        "summary": "从公共缓存与私有事件重新计算单股解释和价格情景",
+        "security": [
+          {
+            "Session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "market",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "CN",
+                "HK",
+                "US"
+              ]
+            }
+          },
+          {
+            "name": "symbol",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "horizon",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "enum": [
+                20,
+                60,
+                120
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数非法",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要登录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "跨域、Host 或 CSRF 校验失败",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "股票或可停止任务不存在",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/potential/jobs": {
+      "get": {
+        "operationId": "potentialJobs",
+        "summary": "当前租户最近 12 个扫描任务",
+        "security": [
+          {
+            "Session": []
+          }
+        ],
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数非法",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要登录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "跨域、Host 或 CSRF 校验失败",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "potentialStartJob",
+        "summary": "创建目录同步或逐股分析任务",
+        "security": [
+          {
+            "Session": [],
+            "CSRF": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数非法",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要登录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "跨域、Host 或 CSRF 校验失败",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "活动任务冲突或目录未完成",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "每用户每分钟至多 12 次任务创建",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "market"
+                ],
+                "properties": {
+                  "market": {
+                    "type": "string",
+                    "enum": [
+                      "CN",
+                      "HK",
+                      "US"
+                    ]
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "sync",
+                      "analyze"
+                    ],
+                    "default": "analyze"
+                  },
+                  "scope": {
+                    "type": "string",
+                    "enum": [
+                      "all"
+                    ]
+                  },
+                  "symbols": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "description": "同步任务无需 symbols；分析选择 scope=all 或 symbols。全市场要求完整目录。同租户、同市场、同类型的活动任务不重复排队。"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/potential/jobs/{jobId}/cancel": {
+      "post": {
+        "operationId": "potentialCancelJob",
+        "summary": "停止当前租户任务并保留已完成结果",
+        "security": [
+          {
+            "Session": [],
+            "CSRF": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "jobId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数非法",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要登录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "跨域、Host 或 CSRF 校验失败",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "股票或可停止任务不存在",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/potential/events": {
+      "get": {
+        "operationId": "potentialEvents",
+        "summary": "当前租户有来源的人工事件评估",
+        "security": [
+          {
+            "Session": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "market",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "CN",
+                "HK",
+                "US"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数非法",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要登录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "跨域、Host 或 CSRF 校验失败",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "potentialCreateEvent",
+        "summary": "保存人工评估，重新计算受影响的已有报告",
+        "security": [
+          {
+            "Session": [],
+            "CSRF": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数非法",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要登录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "跨域、Host 或 CSRF 校验失败",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "market",
+                  "title",
+                  "sourceUrl",
+                  "publishedAt",
+                  "expiresAt",
+                  "impact",
+                  "rationale"
+                ],
+                "properties": {
+                  "market": {
+                    "type": "string",
+                    "enum": [
+                      "CN",
+                      "HK",
+                      "US"
+                    ]
+                  },
+                  "symbol": {
+                    "type": "string",
+                    "default": "*"
+                  },
+                  "category": {
+                    "type": "string",
+                    "enum": [
+                      "policy",
+                      "governance"
+                    ],
+                    "default": "policy"
+                  },
+                  "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  },
+                  "sourceUrl": {
+                    "type": "string",
+                    "format": "uri",
+                    "maxLength": 1500
+                  },
+                  "publishedAt": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "expiresAt": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "impact": {
+                    "type": "integer",
+                    "minimum": -2,
+                    "maximum": 2
+                  },
+                  "rationale": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2000
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/live/status": {
+      "get": {
+        "operationId": "liveStatus",
+        "summary": "真实来源模式、目标更新间隔与实时认证状态",
+        "security": [
+          {
+            "Session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功"
+          },
+          "400": {
+            "description": "参数非法"
+          },
+          "401": {
+            "description": "需要登录"
+          },
+          "403": {
+            "description": "Host、跨域或 CSRF 校验失败"
+          }
+        }
+      }
+    },
+    "/api/live/datasets": {
+      "post": {
+        "operationId": "liveDataset",
+        "summary": "从源接入真实 OHLCV 并开启后台更新",
+        "security": [
+          {
+            "Session": [],
+            "CSRF": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "成功"
+          },
+          "400": {
+            "description": "参数非法"
+          },
+          "401": {
+            "description": "需要登录"
+          },
+          "403": {
+            "description": "Host、跨域或 CSRF 校验失败"
+          },
+          "404": {
+            "description": "股票不在目录"
+          },
+          "503": {
+            "description": "源不可用、日线不完整或未来数据，拒绝构造"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "market",
+                  "symbol"
+                ],
+                "properties": {
+                  "market": {
+                    "type": "string",
+                    "enum": [
+                      "CN",
+                      "HK",
+                      "US"
+                    ]
+                  },
+                  "symbol": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/live/subscribe": {
+      "post": {
+        "operationId": "liveSubscribe",
+        "summary": "订阅当前页面报价及选中股票的深度更新，90 秒租约",
+        "security": [
+          {
+            "Session": [],
+            "CSRF": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功"
+          },
+          "400": {
+            "description": "参数非法"
+          },
+          "401": {
+            "description": "需要登录"
+          },
+          "403": {
+            "description": "Host、跨域或 CSRF 校验失败"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "market",
+                  "symbols"
+                ],
+                "properties": {
+                  "market": {
+                    "type": "string",
+                    "enum": [
+                      "CN",
+                      "HK",
+                      "US"
+                    ]
+                  },
+                  "symbols": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "selected": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/trading/rules": {
+      "get": {
+        "summary": "交易规则与交易所本地交易阶段",
+        "operationId": "getTradingRules",
+        "security": [
+          {
+            "Session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已核验日历、规则及明确的未支持状态",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "version",
+                    "markets",
+                    "profiles"
+                  ],
+                  "properties": {
+                    "version": {
+                      "type": "string"
+                    },
+                    "markets": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "profiles": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未认证"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "API-001.request": {
+        "type": "object",
+        "properties": {
+          "idea": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 10000
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "sourceVersion": {
+            "type": "string",
+            "pattern": "^\\d+\\.\\d+\\.\\d+$"
+          },
+          "generator": {
+            "type": "string",
+            "enum": [
+              "template",
+              "gateway"
+            ]
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "all",
+              "strategy",
+              "execution",
+              "data"
+            ]
+          }
+        },
+        "required": [
+          "idea",
+          "idempotencyKey",
+          "sourceVersion"
+        ],
+        "additionalProperties": true
+      },
+      "API-001.response": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "description": "项目标识，服务端生成且全局唯一"
+          },
+          "status": {
+            "type": "string",
+            "description": "任务状态，取值来自项目生成状态机"
+          },
+          "requestId": {
+            "type": "string",
+            "description": "端到端追踪标识"
+          }
+        },
+        "required": [
+          "projectId",
+          "status",
+          "requestId"
+        ],
+        "additionalProperties": true
+      },
+      "API-002.request": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "description": "项目标识，路径参数"
+          },
+          "sourceVersion": {
+            "type": "string",
+            "description": "客户端已知版本，用于条件查询"
+          },
+          "includeChecklist": {
+            "type": "boolean",
+            "description": "是否在响应中包含待确认清单摘要"
+          }
+        },
+        "required": [
+          "projectId"
+        ],
+        "additionalProperties": true
+      },
+      "API-002.response": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "description": "项目标识"
+          },
+          "status": {
+            "type": "string",
+            "description": "当前项目状态，取值来自项目生成状态机"
+          },
+          "currentVersionId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "checklistSummary": {
+            "type": "object",
+            "properties": {
+              "strategy": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "execution": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "data": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "strategy",
+              "execution",
+              "data"
+            ],
+            "additionalProperties": false
+          },
+          "idea": {
+            "type": "string"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sourceVersion": {
+            "type": "string"
+          },
+          "generator": {
+            "type": "string",
+            "enum": [
+              "template",
+              "gateway"
+            ]
+          },
+          "promptVersion": {
+            "type": "string"
+          },
+          "confirmedCount": {
+            "type": "integer"
+          },
+          "totalCount": {
+            "type": "integer"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "projectId",
+          "status"
+        ],
+        "additionalProperties": true
+      },
+      "API-003.request": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "description": "项目标识，路径参数"
+          },
+          "direction": {
+            "type": "string",
+            "description": "筛选方向，取值 strategy、execution、data 或 all"
+          },
+          "includeOutOfScope": {
+            "type": "boolean",
+            "description": "是否包含范围外事项"
+          }
+        },
+        "required": [
+          "projectId"
+        ],
+        "additionalProperties": true
+      },
+      "API-003.response": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "description": "项目标识"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChecklistItem"
+            }
+          },
+          "outOfScopeItems": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChecklistItem"
+            }
+          }
+        },
+        "required": [
+          "projectId",
+          "items"
+        ],
+        "additionalProperties": true
+      },
+      "Entity.Project": {
+        "type": "object",
+        "description": "保存客户原始想法、项目状态与当前版本引用，作为需求拆解流程的根实体。",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "项目标识，服务端生成且全局唯一；来源：服务端生成"
+          },
+          "idea": {
+            "type": "string",
+            "description": "客户原始想法，保留原文用于追溯且限制长度；来源：客户输入"
+          },
+          "status": {
+            "type": "string",
+            "description": "当前生成状态，取值来自项目生成状态机；来源：编排服务计算"
+          },
+          "currentVersionId": {
+            "type": "string",
+            "description": "当前有效项目版本；失败时不得指向未通过校验的版本；来源：版本服务生成"
+          },
+          "tenantId": {
+            "type": "string",
+            "description": "租户标识，用于隔离项目数据；来源：认证上下文"
+          }
+        },
+        "required": [
+          "id",
+          "idea",
+          "status",
+          "tenantId"
+        ],
+        "x-primary-key": "id",
+        "x-relationships": [
+          "一个 Project 有多个 ProjectVersion",
+          "一个 Project 有多个 ChecklistItem"
+        ],
+        "x-constraints": [
+          "idea 非空且长度在产品契约范围内",
+          "status 只能取状态机定义值"
+        ],
+        "x-retention": "保留期限、租户隔离、删除权、备份副本和脱敏规则待确认；任何个人信息不得默认永久保存。"
+      },
+      "Entity.ChecklistItem": {
+        "type": "object",
+        "description": "记录策略、执行与数据三个方向的待确认项、假设与范围外事项，并关联来源场景与待确认状态。",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "清单项标识，服务端生成且全局唯一；来源：服务端生成"
+          },
+          "projectId": {
+            "type": "string",
+            "description": "所属项目标识，关联 Project.id；来源：项目上下文"
+          },
+          "direction": {
+            "type": "string",
+            "description": "清单方向，取值 strategy、execution 或 data；来源：清单生成服务"
+          },
+          "title": {
+            "type": "string",
+            "description": "待确认项或假设的标题；来源：清单生成服务"
+          },
+          "status": {
+            "type": "string",
+            "description": "待确认状态，取值 pending、confirmed 或 deferred；来源：人工确认或系统计算"
+          },
+          "sourceScenarioId": {
+            "type": "string",
+            "description": "来源场景标识，用于追溯待确认项出处；来源：需求拆解结果"
+          }
+        },
+        "required": [
+          "id",
+          "projectId",
+          "direction",
+          "title",
+          "status"
+        ],
+        "x-primary-key": "id",
+        "x-relationships": [
+          "多个 ChecklistItem 属于一个 Project",
+          "一个 ChecklistItem 可关联一个来源场景"
+        ],
+        "x-constraints": [
+          "direction 只能取 strategy、execution 或 data",
+          "status 只能取 pending、confirmed 或 deferred"
+        ],
+        "x-retention": "保留期限与归档策略待确认；删除时需保留审计记录；备份副本需按租户隔离。"
+      },
+      "Entity.AuditEvent": {
+        "type": "object",
+        "description": "记录项目创建、状态流转、人工确认与清单变更等关键操作，用于追溯与合规审计。",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "审计事件标识，服务端生成且全局唯一；来源：服务端生成"
+          },
+          "projectId": {
+            "type": "string",
+            "description": "关联项目标识，关联 Project.id；来源：项目上下文"
+          },
+          "eventType": {
+            "type": "string",
+            "description": "事件类型，取值 project_created、status_changed、checklist_updated 或 manual_takeover；来源：服务端记录"
+          },
+          "actorId": {
+            "type": "string",
+            "description": "操作者标识；系统自动操作时可为空；来源：认证上下文"
+          },
+          "occurredAt": {
+            "type": "string",
+            "description": "事件发生时间，ISO 8601 格式；来源：服务端生成"
+          }
+        },
+        "required": [
+          "id",
+          "projectId",
+          "eventType",
+          "occurredAt"
+        ],
+        "x-primary-key": "id",
+        "x-relationships": [
+          "多个 AuditEvent 属于一个 Project",
+          "一个 AuditEvent 可关联一个操作者"
+        ],
+        "x-constraints": [
+          "eventType 只能取允许集合内的值",
+          "occurredAt 必须为合法 ISO 8601 时间"
+        ],
+        "x-retention": "审计事件保留期限待确认；归档后不得修改；删除需保留最小审计记录并符合合规要求。"
+      },
+      "Error": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "fields": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "message"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "retryable": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "message",
+              "retryable"
+            ],
+            "additionalProperties": false
+          },
+          "requestId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error",
+          "requestId"
+        ],
+        "additionalProperties": false
+      },
+      "ChecklistItem": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "strategy",
+              "execution",
+              "data"
+            ]
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "question",
+              "assumption",
+              "out_of_scope"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "confirmed",
+              "deferred"
+            ]
+          },
+          "sourceScenarioId": {
+            "type": "string",
+            "enum": [
+              "SCN-001",
+              "SCN-002",
+              "SCN-003"
+            ]
+          },
+          "note": {
+            "type": "string",
+            "maxLength": 2000
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "id",
+          "direction",
+          "kind",
+          "title",
+          "reason",
+          "status",
+          "sourceScenarioId",
+          "note",
+          "revision"
+        ],
+        "additionalProperties": false
+      },
+      "ModelOutput": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "direction": {
+                  "type": "string",
+                  "enum": [
+                    "strategy",
+                    "execution",
+                    "data"
+                  ]
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "question",
+                    "assumption",
+                    "out_of_scope"
+                  ]
+                },
+                "title": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                },
+                "reason": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1000
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "pending"
+                  ]
+                },
+                "sourceScenarioId": {
+                  "type": "string",
+                  "enum": [
+                    "SCN-001",
+                    "SCN-002",
+                    "SCN-003"
+                  ]
+                }
+              },
+              "required": [
+                "direction",
+                "kind",
+                "title",
+                "reason",
+                "status",
+                "sourceScenarioId"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1,
+            "maxItems": 60
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "additionalProperties": false
+      },
+      "Bar": {
+        "type": "object",
+        "properties": {
+          "date": {
+            "type": "string",
+            "format": "date"
+          },
+          "open": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "high": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "low": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "close": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "volume": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "date",
+          "open",
+          "high",
+          "low",
+          "close",
+          "volume"
+        ],
+        "additionalProperties": false
+      },
+      "DatasetCreate": {
+        "type": "object",
+        "properties": {
+          "symbol": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "market": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "currency": {
+            "type": "string",
+            "pattern": "^[A-Z]{3}$"
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "csv": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "symbol",
+          "market",
+          "currency",
+          "source",
+          "csv"
+        ],
+        "additionalProperties": false
+      },
+      "Dataset": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "symbol": {
+            "type": "string"
+          },
+          "market": {
+            "type": "string"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "imported_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "bars": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Bar"
+            }
+          },
+          "tradingRules": {
+            "type": "object"
+          },
+          "marketSession": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "id",
+          "symbol",
+          "market",
+          "currency",
+          "source",
+          "imported_at",
+          "bars"
+        ],
+        "additionalProperties": false
+      },
+      "DatasetSummary": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "symbol": {
+            "type": "string"
+          },
+          "market": {
+            "type": "string"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "imported_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "barCount": {
+            "type": "integer"
+          },
+          "firstDate": {
+            "type": "string",
+            "format": "date"
+          },
+          "lastDate": {
+            "type": "string",
+            "format": "date"
+          },
+          "lastClose": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "symbol",
+          "market",
+          "currency",
+          "source",
+          "imported_at",
+          "barCount",
+          "firstDate",
+          "lastDate",
+          "lastClose"
+        ],
+        "additionalProperties": false
+      },
+      "BacktestParameters": {
+        "type": "object",
+        "properties": {
+          "strategy": {
+            "type": "string",
+            "enum": [
+              "sma",
+              "buy_hold"
+            ]
+          },
+          "initialCash": {
+            "type": "number",
+            "minimum": 100,
+            "maximum": 1000000000.0
+          },
+          "fast": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 250
+          },
+          "slow": {
+            "type": "integer",
+            "minimum": 3,
+            "maximum": 500
+          },
+          "feeBps": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1000
+          },
+          "slippageBps": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1000
+          },
+          "maxPositionPct": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "stopLossPct": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "maxDrawdownPct": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "lotSize": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10000
+          },
+          "settlementDays": {
+            "type": "integer",
+            "enum": [
+              0,
+              1
+            ]
+          },
+          "annualDays": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 366
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "BacktestMetrics": {
+        "type": "object",
+        "properties": {
+          "initialCash": {
+            "type": "number"
+          },
+          "finalEquity": {
+            "type": "number"
+          },
+          "totalReturn": {
+            "type": "number"
+          },
+          "benchmarkReturn": {
+            "type": "number"
+          },
+          "maxDrawdown": {
+            "type": "number"
+          },
+          "sharpe": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "tradeCount": {
+            "type": "integer"
+          },
+          "closedTrades": {
+            "type": "integer"
+          },
+          "winRate": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "fees": {
+            "type": "number"
+          },
+          "openQuantity": {
+            "type": "integer"
+          },
+          "riskHalted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "initialCash",
+          "finalEquity",
+          "totalReturn",
+          "benchmarkReturn",
+          "maxDrawdown",
+          "sharpe",
+          "tradeCount",
+          "closedTrades",
+          "winRate",
+          "fees",
+          "openQuantity",
+          "riskHalted"
+        ],
+        "additionalProperties": false
+      },
+      "CurvePoint": {
+        "type": "object",
+        "properties": {
+          "date": {
+            "type": "string"
+          },
+          "equity": {
+            "type": "number"
+          },
+          "benchmark": {
+            "type": "number"
+          },
+          "drawdown": {
+            "type": "number"
+          },
+          "cash": {
+            "type": "number"
+          },
+          "quantity": {
+            "type": "integer"
+          },
+          "unsettledCash": {
+            "type": "number",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "date",
+          "equity",
+          "benchmark",
+          "drawdown",
+          "cash",
+          "quantity"
+        ],
+        "additionalProperties": false
+      },
+      "Trade": {
+        "type": "object",
+        "properties": {
+          "date": {
+            "type": "string"
+          },
+          "signalDate": {
+            "type": "string"
+          },
+          "side": {
+            "type": "string",
+            "enum": [
+              "buy",
+              "sell"
+            ]
+          },
+          "quantity": {
+            "type": "integer"
+          },
+          "price": {
+            "type": "number"
+          },
+          "fee": {
+            "type": "number"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "pnl": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "date",
+          "signalDate",
+          "side",
+          "quantity",
+          "price",
+          "fee",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "BacktestReport": {
+        "type": "object",
+        "properties": {
+          "parameters": {
+            "$ref": "#/components/schemas/BacktestParameters"
+          },
+          "metrics": {
+            "$ref": "#/components/schemas/BacktestMetrics"
+          },
+          "curve": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CurvePoint"
+            }
+          },
+          "trades": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Trade"
+            }
+          },
+          "unfilledSignal": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 3,
+                "maxItems": 3
+              }
+            ]
+          },
+          "methodology": {
+            "type": "string"
+          },
+          "tradingRules": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "blockedExecutions": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          }
+        },
+        "required": [
+          "parameters",
+          "metrics",
+          "curve",
+          "trades",
+          "unfilledSignal",
+          "methodology"
+        ],
+        "additionalProperties": false
+      },
+      "BacktestResult": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "datasetId": {
+            "type": "string"
+          },
+          "symbol": {
+            "type": "string"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "report": {
+            "$ref": "#/components/schemas/BacktestReport"
+          }
+        },
+        "required": [
+          "id",
+          "datasetId",
+          "symbol",
+          "currency",
+          "report"
+        ],
+        "additionalProperties": false
+      },
+      "Credentials": {
+        "type": "object",
+        "properties": {
+          "username": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_\\-]{3,40}$"
+          },
+          "password": {
+            "type": "string",
+            "minLength": 10,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "username",
+          "password"
+        ],
+        "additionalProperties": false
+      },
+      "SessionInfo": {
+        "type": "object",
+        "properties": {
+          "username": {
+            "type": "string"
+          },
+          "csrfToken": {
+            "type": "string"
+          },
+          "workspaceId": {
+            "type": "string",
+            "description": "当前用户的独立工作区标识，用于检测浏览器会话切换"
+          }
+        },
+        "required": [
+          "username",
+          "csrfToken",
+          "workspaceId"
+        ],
+        "additionalProperties": false
+      },
+      "PaperAccountCreate": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "currency": {
+            "type": "string",
+            "pattern": "^[A-Z]{3}$"
+          },
+          "initialCash": {
+            "type": "number",
+            "minimum": 100,
+            "maximum": 1000000000.0
+          }
+        },
+        "required": [
+          "name",
+          "currency",
+          "initialCash"
+        ],
+        "additionalProperties": false
+      },
+      "PaperOrderCreate": {
+        "type": "object",
+        "properties": {
+          "accountId": {
+            "type": "string"
+          },
+          "datasetId": {
+            "type": "string"
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "side": {
+            "type": "string",
+            "enum": [
+              "buy",
+              "sell"
+            ]
+          },
+          "quantity": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100000000
+          },
+          "feeBps": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1000
+          },
+          "slippageBps": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1000
+          }
+        },
+        "required": [
+          "accountId",
+          "datasetId",
+          "idempotencyKey",
+          "side",
+          "quantity"
+        ],
+        "additionalProperties": false
+      },
+      "PaperOrderResult": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "fee": {
+            "type": "number"
+          },
+          "priceDate": {
+            "type": "string"
+          },
+          "cash": {
+            "type": "number"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "historical_snapshot"
+            ]
+          },
+          "reused": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "LoginCredentials": {
+        "type": "object",
+        "properties": {
+          "username": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_\\-]{3,40}$"
+          },
+          "password": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "username",
+          "password"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "securitySchemes": {
+      "Session": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "quant_session"
+      },
+      "CSRF": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-CSRF-Token"
+      }
+    }
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8765"
+    }
+  ],
+  "security": [
+    {
+      "Session": []
+    }
+  ]
+}

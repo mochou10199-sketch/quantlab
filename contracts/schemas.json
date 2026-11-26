@@ -1,0 +1,274 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "API-001.request": {
+      "type": "object",
+      "properties": {
+        "idea": {
+          "type": "string",
+          "description": "客户关于AI量化股市交易系统的原始想法"
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "description": "防止重复创建项目的幂等键"
+        },
+        "sourceVersion": {
+          "type": "string",
+          "description": "输入所基于的项目版本"
+        }
+      },
+      "required": [
+        "idea",
+        "idempotencyKey",
+        "sourceVersion"
+      ],
+      "additionalProperties": true
+    },
+    "API-001.response": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "description": "项目标识，服务端生成且全局唯一"
+        },
+        "status": {
+          "type": "string",
+          "description": "任务状态，取值来自项目生成状态机"
+        },
+        "requestId": {
+          "type": "string",
+          "description": "端到端追踪标识"
+        }
+      },
+      "required": [
+        "projectId",
+        "status",
+        "requestId"
+      ],
+      "additionalProperties": true
+    },
+    "API-002.request": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "description": "项目标识，路径参数"
+        },
+        "sourceVersion": {
+          "type": "string",
+          "description": "客户端已知版本，用于条件查询"
+        },
+        "includeChecklist": {
+          "type": "boolean",
+          "description": "是否在响应中包含待确认清单摘要"
+        }
+      },
+      "required": [
+        "projectId"
+      ],
+      "additionalProperties": true
+    },
+    "API-002.response": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "description": "项目标识"
+        },
+        "status": {
+          "type": "string",
+          "description": "当前项目状态，取值来自项目生成状态机"
+        },
+        "currentVersionId": {
+          "type": "string",
+          "description": "当前有效项目版本；失败时不得指向未通过校验的版本"
+        }
+      },
+      "required": [
+        "projectId",
+        "status"
+      ],
+      "additionalProperties": true
+    },
+    "API-003.request": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "description": "项目标识，路径参数"
+        },
+        "direction": {
+          "type": "string",
+          "description": "筛选方向，取值 strategy、execution、data 或 all"
+        },
+        "includeOutOfScope": {
+          "type": "boolean",
+          "description": "是否包含范围外事项"
+        }
+      },
+      "required": [
+        "projectId"
+      ],
+      "additionalProperties": true
+    },
+    "API-003.response": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "description": "项目标识"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "x-unresolved-type": "unknown"
+          },
+          "description": "待确认项列表，每项包含方向、标题、待确认状态与来源场景"
+        },
+        "outOfScopeItems": {
+          "type": "array",
+          "items": {
+            "x-unresolved-type": "unknown"
+          },
+          "description": "范围外事项列表，每项包含方向、标题与原因"
+        }
+      },
+      "required": [
+        "projectId",
+        "items"
+      ],
+      "additionalProperties": true
+    },
+    "Entity.Project": {
+      "type": "object",
+      "description": "保存客户原始想法、项目状态与当前版本引用，作为需求拆解流程的根实体。",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "项目标识，服务端生成且全局唯一；来源：服务端生成"
+        },
+        "idea": {
+          "type": "string",
+          "description": "客户原始想法，保留原文用于追溯且限制长度；来源：客户输入"
+        },
+        "status": {
+          "type": "string",
+          "description": "当前生成状态，取值来自项目生成状态机；来源：编排服务计算"
+        },
+        "currentVersionId": {
+          "type": "string",
+          "description": "当前有效项目版本；失败时不得指向未通过校验的版本；来源：版本服务生成"
+        },
+        "tenantId": {
+          "type": "string",
+          "description": "租户标识，用于隔离项目数据；来源：认证上下文"
+        }
+      },
+      "required": [
+        "id",
+        "idea",
+        "status",
+        "tenantId"
+      ],
+      "x-primary-key": "id",
+      "x-relationships": [
+        "一个 Project 有多个 ProjectVersion",
+        "一个 Project 有多个 ChecklistItem"
+      ],
+      "x-constraints": [
+        "idea 非空且长度在产品契约范围内",
+        "status 只能取状态机定义值"
+      ],
+      "x-retention": "保留期限、租户隔离、删除权、备份副本和脱敏规则待确认；任何个人信息不得默认永久保存。"
+    },
+    "Entity.ChecklistItem": {
+      "type": "object",
+      "description": "记录策略、执行与数据三个方向的待确认项、假设与范围外事项，并关联来源场景与待确认状态。",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "清单项标识，服务端生成且全局唯一；来源：服务端生成"
+        },
+        "projectId": {
+          "type": "string",
+          "description": "所属项目标识，关联 Project.id；来源：项目上下文"
+        },
+        "direction": {
+          "type": "string",
+          "description": "清单方向，取值 strategy、execution 或 data；来源：清单生成服务"
+        },
+        "title": {
+          "type": "string",
+          "description": "待确认项或假设的标题；来源：清单生成服务"
+        },
+        "status": {
+          "type": "string",
+          "description": "待确认状态，取值 pending、confirmed 或 deferred；来源：人工确认或系统计算"
+        },
+        "sourceScenarioId": {
+          "type": "string",
+          "description": "来源场景标识，用于追溯待确认项出处；来源：需求拆解结果"
+        }
+      },
+      "required": [
+        "id",
+        "projectId",
+        "direction",
+        "title",
+        "status"
+      ],
+      "x-primary-key": "id",
+      "x-relationships": [
+        "多个 ChecklistItem 属于一个 Project",
+        "一个 ChecklistItem 可关联一个来源场景"
+      ],
+      "x-constraints": [
+        "direction 只能取 strategy、execution 或 data",
+        "status 只能取 pending、confirmed 或 deferred"
+      ],
+      "x-retention": "保留期限与归档策略待确认；删除时需保留审计记录；备份副本需按租户隔离。"
+    },
+    "Entity.AuditEvent": {
+      "type": "object",
+      "description": "记录项目创建、状态流转、人工确认与清单变更等关键操作，用于追溯与合规审计。",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "审计事件标识，服务端生成且全局唯一；来源：服务端生成"
+        },
+        "projectId": {
+          "type": "string",
+          "description": "关联项目标识，关联 Project.id；来源：项目上下文"
+        },
+        "eventType": {
+          "type": "string",
+          "description": "事件类型，取值 project_created、status_changed、checklist_updated 或 manual_takeover；来源：服务端记录"
+        },
+        "actorId": {
+          "type": "string",
+          "description": "操作者标识；系统自动操作时可为空；来源：认证上下文"
+        },
+        "occurredAt": {
+          "type": "string",
+          "description": "事件发生时间，ISO 8601 格式；来源：服务端生成"
+        }
+      },
+      "required": [
+        "id",
+        "projectId",
+        "eventType",
+        "occurredAt"
+      ],
+      "x-primary-key": "id",
+      "x-relationships": [
+        "多个 AuditEvent 属于一个 Project",
+        "一个 AuditEvent 可关联一个操作者"
+      ],
+      "x-constraints": [
+        "eventType 只能取允许集合内的值",
+        "occurredAt 必须为合法 ISO 8601 时间"
+      ],
+      "x-retention": "审计事件保留期限待确认；归档后不得修改；删除需保留最小审计记录并符合合规要求。"
+    }
+  }
+}
