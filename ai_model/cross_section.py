@@ -9,6 +9,8 @@ Inspired by institutional multi-factor pipelines (e.g. Microsoft Qlib / High-Fly
 """
 import json
 import time
+import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,6 +23,13 @@ from lgbm_engine import MARKET_BENCHMARK, MARKET_UNIVERSE, _fetch_yahoo_bars
 
 ROOT = Path(__file__).resolve().parent.parent
 PANEL_DIR = ROOT / 'runtime' / 'ai_models' / 'panels'
+UNIVERSE_FILE = ROOT / 'runtime' / 'ai_models' / 'universe_full.json'
+
+TENCENT_INDEX_CODE = {
+    'CN': 'sh000300',
+    'HK': 'hkHSI',
+    'US': 'us.INX',
+}
 
 # 24 core OHLCV/alpha features fed into the sequence GRU model (compact, fast, high signal)
 GRU_FEATURES = [
@@ -29,6 +38,66 @@ GRU_FEATURES = [
     'STD5', 'STD20', 'BETA5', 'BETA20', 'RSQR20', 'RSV20',
     'CORR5', 'CORR20', 'CNTD5', 'CNTD20', 'VMA5',
 ]
+
+
+def _load_tc_code_map(market):
+    if not UNIVERSE_FILE.exists():
+        return {}
+    try:
+        rows = (json.loads(UNIVERSE_FILE.read_text(encoding='utf-8')).get('markets') or {}).get(market.upper()) or []
+        return {r['symbol']: r['tencentCode'] for r in rows if r.get('symbol') and r.get('tencentCode')}
+    except Exception:
+        return {}
+
+
+def _yahoo_ticker_to_tencent_code(market, ticker, tc_map):
+    m = market.upper()
+    if m == 'CN':
+        if ticker.endswith('.SS'):
+            return 'sh' + ticker[:-3]
+        if ticker.endswith('.SZ'):
+            return 'sz' + ticker[:-3]
+        if ticker.endswith('.BJ'):
+            return 'bj' + ticker[:-3]
+        return ticker
+    if m == 'HK':
+        code = ticker.replace('.HK', '')
+        return 'hk' + (code.zfill(5) if code.isdigit() else code)
+    sym_dot = ticker.replace('-', '.')
+    tc = tc_map.get(sym_dot) or tc_map.get(ticker)
+    if tc:
+        return 'us' + tc
+    return None
+
+
+def _fetch_tencent_5y_bars(tc_code, bars_count=1250, timeout=10):
+    if not tc_code:
+        return []
+    url = (
+        'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param='
+        + urllib.parse.quote(f'{tc_code},day,,,{bars_count},qfq', safe=',.')
+    )
+    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 QuantLab-AI/2.0', 'Referer': 'https://gu.qq.com/'})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        js = json.loads(resp.read().decode('utf-8', errors='ignore'))
+    sub = (js.get('data') or {}).get(tc_code)
+    if not isinstance(sub, dict):
+        return []
+    rows = sub.get('qfqday') or sub.get('day') or []
+    mult = 100.0 if tc_code.startswith(('sh6', 'sz0', 'sz3')) else 1.0
+    bars = []
+    for r in rows:
+        if len(r) < 6:
+            continue
+        try:
+            day = str(r[0])[:10]
+            o, c, h, l, v = float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5]) * mult
+            if min(o, h, l, c) <= 0 or v < 0 or h < max(o, c) or l > min(o, c):
+                continue
+            bars.append({'date': day, 'open': o, 'high': h, 'low': l, 'close': c, 'volume': v})
+        except (ValueError, TypeError):
+            continue
+    return bars
 
 
 def load_market_bars(market, refresh=False, max_age_hours=24):
@@ -48,16 +117,24 @@ def load_market_bars(market, refresh=False, max_age_hours=24):
             age_hours = (time.time() - cache_path.stat().st_mtime) / 3600.0
             existing = cached.get('stocks') or {}
             existing_bench = cached.get('benchmark')
-            # Reuse cache directly if fresh and already covers at least 85% of expanded universe + benchmark
-            if not refresh and age_hours < max_age_hours and len(existing) >= int(len(MARKET_UNIVERSE[market]) * 0.85) and existing_bench:
+            if not refresh and age_hours < max_age_hours and len(existing) >= int(len(MARKET_UNIVERSE[market]) * 0.85) and existing_bench and len(existing_bench.get('bars') or []) >= 120:
                 return cached
         except Exception:
             existing = {}
 
+    tc_map = _load_tc_code_map(market)
     stocks = {} if refresh else dict(existing)
-    missing = [t for t in MARKET_UNIVERSE[market] if t not in stocks]
+    missing = [t for t in MARKET_UNIVERSE[market] if t not in stocks or len(stocks[t]) < 120]
 
     def _fetch_one(ticker):
+        tc_code = _yahoo_ticker_to_tencent_code(market, ticker, tc_map)
+        if tc_code:
+            try:
+                bars = _fetch_tencent_5y_bars(tc_code, bars_count=1250, timeout=10)
+                if len(bars) >= 120:
+                    return ticker, bars
+            except Exception:
+                pass
         try:
             bars = _fetch_yahoo_bars(ticker, range_str='5y', timeout=12)
             return ticker, bars if len(bars) >= 120 else None
@@ -70,14 +147,23 @@ def load_market_bars(market, refresh=False, max_age_hours=24):
                 if bars:
                     stocks[ticker] = bars
 
-    bench = existing_bench if (existing_bench and not refresh) else None
+    bench = existing_bench if (existing_bench and len(existing_bench.get('bars') or []) >= 120 and not refresh) else None
     if not bench:
-        try:
-            b_bars = _fetch_yahoo_bars(bench_ticker, range_str='5y', timeout=15)
-            if len(b_bars) >= 120:
-                bench = {'ticker': bench_ticker, 'name': bench_name, 'bars': b_bars}
-        except Exception:
-            pass
+        idx_tc = TENCENT_INDEX_CODE.get(market)
+        if idx_tc:
+            try:
+                b_bars = _fetch_tencent_5y_bars(idx_tc, bars_count=1250, timeout=10)
+                if len(b_bars) >= 120:
+                    bench = {'ticker': bench_ticker, 'name': bench_name, 'bars': b_bars}
+            except Exception:
+                pass
+        if not bench:
+            try:
+                b_bars = _fetch_yahoo_bars(bench_ticker, range_str='5y', timeout=15)
+                if len(b_bars) >= 120:
+                    bench = {'ticker': bench_ticker, 'name': bench_name, 'bars': b_bars}
+            except Exception:
+                pass
 
     if len(stocks) < 5:
         if cache_path.exists():

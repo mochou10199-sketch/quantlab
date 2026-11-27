@@ -101,6 +101,35 @@ def _train_lgbm_fold(X_tr, y_tr, X_te):
     return booster.predict(X_te, num_iteration=booster.best_iteration).astype(np.float32)
 
 
+def _select_diversified(candidates, existing, need, ret_window, corr_cap=0.78, max_corr_peers=1):
+    """Pick up to `need` stocks from ordered `candidates` while avoiding correlated sector/theme clusters."""
+    if need <= 0 or not candidates:
+        return []
+    if ret_window is None or len(ret_window) < 15:
+        return list(candidates[:need])
+    cols = set(ret_window.columns)
+    corr_mat = ret_window.corr()
+    picked = []
+    deferred = []
+    for cand in candidates:
+        if len(picked) >= need:
+            break
+        if cand in cols:
+            peers = 0
+            for h in list(existing) + picked:
+                if h in cols and h != cand:
+                    c_val = corr_mat.at[cand, h]
+                    if pd.notna(c_val) and float(c_val) >= corr_cap:
+                        peers += 1
+            if peers > max_corr_peers:
+                deferred.append(cand)
+                continue
+        picked.append(cand)
+    if len(picked) < need and deferred:
+        picked.extend(deferred[:need - len(picked)])
+    return picked
+
+
 def _compute_weights(symbols, vols, weighting='inv_vol', max_weight=0.25):
     if not symbols:
         return {}
@@ -383,7 +412,22 @@ def run_walk_forward_portfolio(
     for idx, item in enumerate(merged_rankings):
         item['rank'] = idx + 1
 
-    top_items = merged_rankings[:top_k]
+    # De-cluster highly correlated candidates when forming latest Top-K target portfolio
+    full_ret_piv = panel.pivot_table(index='__date__', columns='__symbol__', values='__close__').sort_index().pct_change(fill_method=None)
+    recent_ret_win = full_ret_piv.iloc[-35:] if len(full_ret_piv) >= 15 else None
+    sym_to_ticker = {x['symbol']: x['ticker'] for x in merged_rankings if x.get('ticker')}
+    ordered_tickers = [x['ticker'] for x in merged_rankings[:min(len(merged_rankings), top_k * 4)] if x.get('ticker')]
+    div_tickers = set(_select_diversified(ordered_tickers, [], top_k, recent_ret_win))
+    top_items = [x for x in merged_rankings if x.get('ticker') in div_tickers][:top_k]
+    if len(top_items) < top_k:
+        used_s = {x['symbol'] for x in top_items}
+        for x in merged_rankings:
+            if x['symbol'] not in used_s:
+                top_items.append(x)
+                used_s.add(x['symbol'])
+            if len(top_items) >= top_k:
+                break
+
     target_weights = _compute_weights(
         [x['symbol'] for x in top_items],
         {x['symbol']: x.get('vol20') for x in top_items},
@@ -462,8 +506,9 @@ def run_walk_forward_portfolio(
         if idx == 0 or idx % rebalance_days == 0:
             scores_t = info_t['scores']
             ranked_syms = sorted(scores_t.keys(), key=lambda s: scores_t[s], reverse=True)
+            ret_win = full_ret_piv.loc[:d_today].iloc[-35:] if len(full_ret_piv) >= 15 else None
             if not holdings:
-                selected = ranked_syms[:top_k]
+                selected = _select_diversified(ranked_syms, [], top_k, ret_win)
             else:
                 # Keep valid currently held symbols sorted by today's score
                 current = [s for s in holdings if s in scores_t]
@@ -480,7 +525,7 @@ def run_walk_forward_portfolio(
                         to_drop.append(s)
                 kept = [s for s in current if s not in to_drop]
                 need = max(0, top_k - len(kept))
-                selected = kept + non_held[:need]
+                selected = kept + _select_diversified(non_held, kept, need, ret_win)
 
             new_weights = _compute_weights(selected, info_t['vols'], weighting=weighting)
             all_syms = set(holdings) | set(new_weights)

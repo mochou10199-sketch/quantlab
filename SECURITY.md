@@ -57,6 +57,13 @@ python3 -m pip install --only-binary=:all: --target .vendor -r requirements-secu
 /usr/bin/python3 tools/protect_storage.py --restore-archive runtime/archive/protected-files.enc.db --output /absolute/path/recovered-archive
 ```
 
+本机账户查看与交互式密码重置（要求本机具备对应 SQLCipher 密钥权限，密码不在命令行参数中明文传递）：
+
+```sh
+/usr/bin/python3 tools/manage_users.py --list
+/usr/bin/python3 tools/manage_users.py --reset-password <username>
+```
+
 完整性验证可以发现页篡改和错误密钥；它不承诺识别持有密钥的授权写入，也不提供对整个有效旧备份被替换回滚的独立证明。
 
 ## 验证

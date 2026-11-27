@@ -315,6 +315,41 @@ class AIStrategyTests(unittest.TestCase):
             client.predict('US', 'AAPL', bars_jump, cache_ttl=120, move_tolerance=0.004)
             self.assertEqual(len(calls), 2)
 
+    def test_correlation_and_sector_cluster_cap(self):
+        from auto_trader import _exceeds_cluster_cap
+        os.environ['QUANTLAB_AI_DISABLE'] = '1'
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        srv = server.make_server(Path(tmp.name) / 'test.db', port=0, worker=False, strict_data=True)
+        self.addCleanup(srv.server_close)
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        bars_a = make_bars(45, start_price=100.0)
+        bars_b = [{**b, 'close': round(b['close'] * 1.5, 4)} for b in bars_a]  # r = 1.0 with A
+        bars_c = [{**b, 'close': round(b['close'] * 0.8, 4)} for b in bars_a]  # r = 1.0 with A & B
+        # Uncorrelated zig-zag series
+        bars_indep = [
+            {**b, 'close': round(100.0 + (2.0 if i % 3 == 0 else -1.0) * (1 if i % 2 == 0 else -1), 4)}
+            for i, b in enumerate(bars_a)
+        ]
+
+        with srv.store.db() as db:
+            uid_val = server.uid('usr')
+            tenant = server.uid('tenant')
+            db.execute('INSERT INTO users VALUES (?,?,?,?,?)', (uid_val, 'divuser', server.password_hash('DivPass12345!'), tenant, now_iso))
+            acc_id = server.uid('paper')
+            db.execute('INSERT INTO paper_accounts VALUES (?,?,?,?,?,?,?)', (acc_id, tenant, 'US Div', 'USD', 100000, 60000, now_iso))
+            for sym, b_list in [('NVDA', bars_a), ('AMD', bars_b), ('AVGO', bars_c), ('KO', bars_indep)]:
+                db.execute('INSERT INTO market_stocks VALUES (?,?,?,?,?,?,?,?)', ('US', sym, sym, 'NASDAQ', 'USD', None, 'test', now_iso))
+                db.execute('INSERT INTO datasets VALUES (?,?,?,?,?,?,?,?)', ('ds-' + sym, tenant, 'US:' + sym, 'US', 'USD', 'test', now_iso, json.dumps(b_list)))
+            db.execute('INSERT INTO paper_positions VALUES (?,?,?,?)', (acc_id, 'US:NVDA', 10, 1000))
+            db.execute('INSERT INTO paper_positions VALUES (?,?,?,?)', (acc_id, 'US:AMD', 10, 1500))
+
+            # 3rd perfectly correlated stock (AVGO) must be blocked by cluster cap
+            self.assertTrue(_exceeds_cluster_cap(db, tenant, acc_id, {'market': 'US', 'symbol': 'AVGO', 'sector': None}))
+            # Uncorrelated stock (KO) must be allowed
+            self.assertFalse(_exceeds_cluster_cap(db, tenant, acc_id, {'market': 'US', 'symbol': 'KO', 'sector': None}))
+
 
 if __name__ == '__main__':
     unittest.main()

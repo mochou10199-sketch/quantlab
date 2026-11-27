@@ -109,6 +109,71 @@ def _round_trip_cost(market, config):
     stamp_bps = 5.0 if market == 'CN' else (20.0 if market == 'HK' else 0.2)
     return (2.0 * float(config.get('feeBps', 3.0)) + 2.0 * float(config.get('slippageBps', 5.0)) + stamp_bps) / 10000.0
 
+
+def _return_map_from_bars(raw_bars, window=35):
+    try:
+        bars = json.loads(raw_bars) if isinstance(raw_bars, str) else (raw_bars or [])
+        tail = bars[-(window + 1):]
+        out = {}
+        for i in range(1, len(tail)):
+            c0, c1 = float(tail[i - 1]['close']), float(tail[i]['close'])
+            if c0 > 0 and c1 > 0:
+                out[tail[i]['date']] = c1 / c0 - 1.0
+        return out
+    except Exception:
+        return {}
+
+
+def _pearson_dict(a, b, min_overlap=15):
+    common = [d for d in a if d in b]
+    if len(common) < min_overlap:
+        return None
+    xs = [a[d] for d in common]
+    ys = [b[d] for d in common]
+    mx = sum(xs) / len(xs)
+    my = sum(ys) / len(ys)
+    vx = sum((x - mx) ** 2 for x in xs)
+    vy = sum((y - my) ** 2 for y in ys)
+    if vx <= 1e-12 or vy <= 1e-12:
+        return None
+    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / math.sqrt(vx * vy)
+
+
+def _exceeds_cluster_cap(db, tenant, account_id, stock, corr_cap=0.78, max_sector=2, max_corr_peers=1):
+    """Prevent stacking >2 same-sector or highly return-correlated (r>=0.78) positions."""
+    held_rows = db.execute('SELECT symbol FROM paper_positions WHERE account_id=? AND quantity>0', (account_id,)).fetchall()
+    if len(held_rows) < 2:
+        return False
+    cand_sym = stock['market'] + ':' + stock['symbol']
+    cand_sec = (stock.get('sector') or '').strip()
+    if cand_sec:
+        same_sec = 0
+        for r in held_rows:
+            parts = r['symbol'].split(':', 1)
+            if len(parts) == 2:
+                s_row = db.execute('SELECT sector FROM market_stocks WHERE market=? AND symbol=?', (parts[0], parts[1])).fetchone()
+                if s_row and (s_row['sector'] or '').strip() == cand_sec:
+                    same_sec += 1
+        if same_sec >= max_sector:
+            return True
+    cand_ds = db.execute('SELECT bars FROM datasets WHERE tenant_id=? AND symbol=? ORDER BY imported_at DESC LIMIT 1', (tenant, cand_sym)).fetchone()
+    if not cand_ds:
+        return False
+    cand_rets = _return_map_from_bars(cand_ds['bars'])
+    if len(cand_rets) < 15:
+        return False
+    corr_peers = 0
+    for r in held_rows:
+        h_ds = db.execute('SELECT bars FROM datasets WHERE tenant_id=? AND symbol=? ORDER BY imported_at DESC LIMIT 1', (tenant, r['symbol'])).fetchone()
+        if not h_ds:
+            continue
+        c_val = _pearson_dict(cand_rets, _return_map_from_bars(h_ds['bars']))
+        if c_val is not None and c_val >= corr_cap:
+            corr_peers += 1
+            if corr_peers > max_corr_peers:
+                return True
+    return False
+
 class AutoTrader:
     def __init__(self,server,execute,error):
         self.server=server;self.store=server.store;self.execute=execute;self.error=error
@@ -512,7 +577,7 @@ class AutoTrader:
                     qty=max(0,p['quantity']-trading.locked_quantity(db,identity,p['symbol'],market,day))
                     if qty:decisions.append((p['symbol'],'sell',qty,reason))
                     else:self.event(db,identity,'skip','卖出信号已触发，但持仓处于次日可卖锁定',{'symbol':p['symbol'],'reason':reason})
-            filled_this_cycle=0;skip_stats={'quotePending':0,'outlookWeak':0,'aiFiltered':0,'ruleBlocked':0,'budgetOrLot':0}
+            filled_this_cycle=0;skip_stats={'quotePending':0,'outlookWeak':0,'aiFiltered':0,'ruleBlocked':0,'budgetOrLot':0,'corrCluster':0}
             for symbol,side,quantity,reason in decisions:
                 if count>=config['maxDailyTrades']:break
                 if self.fill(db,account,symbol,side,quantity,reason,config,stamp):count+=1;filled_this_cycle+=1
@@ -542,6 +607,7 @@ class AutoTrader:
                 symbol=stock['market']+':'+stock['symbol'];held=db.execute('SELECT quantity FROM paper_positions WHERE account_id=? AND symbol=?',(identity,symbol)).fetchone()
                 if held and held['quantity']>0 or any(x[0]==symbol for x in decisions):continue
                 if db.execute('SELECT count(*) FROM paper_positions WHERE account_id=? AND quantity>0',(identity,)).fetchone()[0]>=config['maxPositions']:break
+                if _exceeds_cluster_cap(db,account['tenant_id'],identity,stock):skip_stats['corrCluster']+=1;continue
                 report=db.execute('SELECT result FROM potential_results WHERE tenant_id=? AND market=? AND symbol=?',(account['tenant_id'],stock['market'],stock['symbol'])).fetchone()
                 if not q or not q.get('fresh'):skip_stats['quotePending']+=1;continue
                 buy_reason='综合评分与趋势同时偏强，按当前权益分配仓位'

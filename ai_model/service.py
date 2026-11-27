@@ -176,18 +176,26 @@ def main():
     stop_sched = threading.Event()
 
     def _auto_refresh_rankings():
-        # Periodically keep daily Top-K rankings fresh (refresh if older than 20 hours)
+        # Periodically keep daily full-market models + Top-K rankings + 5y index benchmarks fresh
         while not stop_sched.wait(1800):
             for m in ('CN', 'HK', 'US'):
                 if stop_sched.is_set():
                     break
                 try:
                     rk = load_saved_rankings(m)
-                    if rk and rk.get('generatedAt'):
+                    needs_full = not rk or rk.get('universeScope') != 'full_market'
+                    if rk and rk.get('generatedAt') and not needs_full:
                         age_h = (datetime.now(timezone.utc) - datetime.fromisoformat(rk['generatedAt'])).total_seconds() / 3600.0
                         if age_h < 20.0:
                             continue
-                    run_walk_forward_portfolio(market=m, top_k=8, n_drop=2, rebalance_days=15, use_gru=True, neutralize=True, refresh_data=True)
+                    with server.train_lock:
+                        try:
+                            from full_market import sync_full_market_klines
+                            sync_full_market_klines(m, bars_count=145, refresh=not needs_full)
+                        except Exception:
+                            pass
+                        lgbm.train_market(m, horizon=5)
+                        run_walk_forward_portfolio(market=m, top_k=8, n_drop=2, rebalance_days=15, use_gru=True, neutralize=True, refresh_data=True)
                 except Exception:
                     pass
 

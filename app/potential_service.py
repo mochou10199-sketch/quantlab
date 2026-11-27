@@ -5,6 +5,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from public_data import PublicData, MARKETS, DataUnavailable, iso_now
 from potential import directional_outlook, technical_observation, analyze, date_time
@@ -18,6 +19,26 @@ class PotentialService:
         self.provider=PublicData()
         self.wakeup=threading.Event()
         self.scan_executor=ThreadPoolExecutor(max_workers=6,thread_name_prefix='potential-scan')
+        self._ai_rank_cache={}
+
+    def ai_rankings_map(self,market):
+        rk_file=Path(__file__).resolve().parent.parent/'runtime'/'ai_models'/f'rankings_{market.upper()}.json'
+        if not rk_file.exists():
+            return {},0,None
+        try:
+            mtime=rk_file.stat().st_mtime
+            cached=self._ai_rank_cache.get(market)
+            if cached and cached[0]==mtime:
+                return cached[1],cached[2],cached[3]
+            payload=json.loads(rk_file.read_text(encoding='utf-8'))
+            items=payload.get('rankings') or []
+            total=int(payload.get('totalRanked') or len(items))
+            as_of=payload.get('asOfDate')
+            mapping={it['symbol']:{'rank':it['rank'],'total':total,'score':it.get('ensembleScore'),'lgbmPred':it.get('lgbmPred'),'asOfDate':as_of} for it in items if it.get('symbol')}
+            self._ai_rank_cache[market]=(mtime,mapping,total,as_of)
+            return mapping,total,as_of
+        except Exception:
+            return {},0,None
 
     def fail(self,status,message):raise self.error_type(status,message)
 
@@ -47,14 +68,28 @@ class PotentialService:
             except ValueError:self.fail(400,'分页参数非法')
             if page>1000:self.fail(400,'分页超出范围')
             sort=query.get('sort',['name'])[0]
-            if sort not in ('name','score','coverage'):self.fail(400,'排序字段非法')
+            if sort not in ('name','score','coverage','ai'):self.fail(400,'排序字段非法')
+            ai_map,ai_total,ai_as_of=self.ai_rankings_map(market)
             # Search wildcards are escaped: text is never SQL syntax.
             search=search.replace('\\','\\\\').replace('%','\\%').replace('_','\\_')
             where="s.market=? AND (s.symbol LIKE ? ESCAPE '\\' OR s.name LIKE ? ESCAPE '\\')"
             params=(market,'%'+search+'%','%'+search+'%')
             total=db.execute('SELECT count(*) FROM market_stocks s WHERE '+where,params).fetchone()[0]
-            order={'name':'s.symbol','score':'r.score IS NULL,r.score DESC,s.symbol','coverage':'r.coverage DESC,s.symbol'}[sort]
-            rows=db.execute('SELECT s.*,r.result,r.score,r.coverage,r.analyzed_at,q.quote AS live_quote,q.attempted_at,q.error AS quote_error FROM market_stocks s LEFT JOIN market_quotes q ON q.market=s.market AND q.symbol=s.symbol LEFT JOIN potential_results r ON r.market=s.market AND r.symbol=s.symbol AND r.tenant_id=? WHERE '+where+' ORDER BY '+order+' LIMIT ? OFFSET ?',(tenant,*params,limit,(page-1)*limit)).fetchall()
+            if sort=='ai' and ai_map:
+                sym_rows=[r[0] for r in db.execute('SELECT s.symbol FROM market_stocks s WHERE '+where,params).fetchall()]
+                sym_rows.sort(key=lambda sym:(0 if sym in ai_map else 1, ai_map[sym]['rank'] if sym in ai_map else 999999, sym))
+                page_syms=sym_rows[(page-1)*limit:page*limit]
+                if page_syms:
+                    placeholders=','.join('?' for _ in page_syms)
+                    fetched=db.execute('SELECT s.*,r.result,r.score,r.coverage,r.analyzed_at,q.quote AS live_quote,q.attempted_at,q.error AS quote_error FROM market_stocks s LEFT JOIN market_quotes q ON q.market=s.market AND q.symbol=s.symbol LEFT JOIN potential_results r ON r.market=s.market AND r.symbol=s.symbol AND r.tenant_id=? WHERE s.market=? AND s.symbol IN ('+placeholders+')',(tenant,market,*page_syms)).fetchall()
+                    by_sym={r['symbol']:r for r in fetched}
+                    rows=[by_sym[sym] for sym in page_syms if sym in by_sym]
+                else:
+                    rows=[]
+            else:
+                eff_sort='score' if sort=='ai' else sort
+                order={'name':'s.symbol','score':'r.score IS NULL,r.score DESC,s.symbol','coverage':'r.coverage DESC,s.symbol'}[eff_sort]
+                rows=db.execute('SELECT s.*,r.result,r.score,r.coverage,r.analyzed_at,q.quote AS live_quote,q.attempted_at,q.error AS quote_error FROM market_stocks s LEFT JOIN market_quotes q ON q.market=s.market AND q.symbol=s.symbol LEFT JOIN potential_results r ON r.market=s.market AND r.symbol=s.symbol AND r.tenant_id=? WHERE '+where+' ORDER BY '+order+' LIMIT ? OFFSET ?',(tenant,*params,limit,(page-1)*limit)).fetchall()
             values=[]
             for row in rows:
                 value=dict(row);result=json.loads(value.pop('result'))if row['result']else None
@@ -67,8 +102,9 @@ class PotentialService:
                 value['historyMini']=(result.get('history',[]) if result else [])[-24:]
                 value['factorSummary']=[{'key':f['key'],'name':f['name'],'score':f['score']} for f in result.get('factors',[])] if result else []
                 value['financialSummary']={k:result.get('financials',{}).get(k) for k in ('reportDate','currency','operatingCashFlow','netIncome','revenue')} if result else {}
+                value['aiRank']=ai_map.get(value['symbol'])
                 values.append(value)
-            return handler.response(200,{'stocks':values,'total':total,'page':page,'limit':limit,'analyzedCount':db.execute('SELECT count(*) FROM potential_results WHERE tenant_id=? AND market=?',(tenant,market)).fetchone()[0]})
+            return handler.response(200,{'stocks':values,'total':total,'page':page,'limit':limit,'analyzedCount':db.execute('SELECT count(*) FROM potential_results WHERE tenant_id=? AND market=?',(tenant,market)).fetchone()[0],'aiRankedTotal':ai_total,'aiAsOfDate':ai_as_of})
         match=re.fullmatch(r'/api/potential/stocks/([^/]+)/([^/]+)',path)
         if match and method=='GET':
             market=self.validate_market(match[1]);symbol=match[2];stock=self.stock(db,market,symbol)
