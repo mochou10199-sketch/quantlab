@@ -13,6 +13,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -53,11 +54,19 @@ MARKET_UNIVERSE = {
         '601328.SS', '601601.SS', '601628.SS', '601668.SS', '601688.SS',
         '601766.SS', '601816.SS', '601888.SS', '601919.SS', '601988.SS',
         '603288.SS', '603501.SS', '603986.SS', '688981.SS', '688111.SS',
+        '688256.SS', '688041.SS', '688012.SS', '688008.SS', '688169.SS',
+        '688599.SS', '688223.SS', '603019.SS', '601127.SS', '600418.SS',
+        '600584.SS', '603893.SS', '605117.SS', '600150.SS', '600760.SS',
+        '601728.SS', '600938.SS', '601698.SS', '603799.SS', '603369.SS',
         '000858.SZ', '000333.SZ', '002594.SZ', '300750.SZ', '000001.SZ',
         '002415.SZ', '300059.SZ', '000651.SZ', '002475.SZ', '000002.SZ',
         '002714.SZ', '300015.SZ', '002352.SZ', '000568.SZ', '300124.SZ',
         '000063.SZ', '000100.SZ', '000661.SZ', '000725.SZ', '002027.SZ',
         '002230.SZ', '002304.SZ', '002371.SZ', '300274.SZ', '300760.SZ',
+        '300308.SZ', '300502.SZ', '300394.SZ', '300474.SZ', '300033.SZ',
+        '300498.SZ', '300122.SZ', '002241.SZ', '002463.SZ', '002916.SZ',
+        '000977.SZ', '000938.SZ', '002049.SZ', '002156.SZ', '002459.SZ',
+        '002129.SZ', '000792.SZ', '002050.SZ', '300450.SZ', '300782.SZ',
     ],
     'HK': [
         '0700.HK', '9988.HK', '3690.HK', '0941.HK', '1299.HK',
@@ -72,6 +81,10 @@ MARKET_UNIVERSE = {
         '1024.HK', '1038.HK', '1044.HK', '1093.HK', '1109.HK',
         '1113.HK', '1177.HK', '1876.HK', '1928.HK', '2269.HK',
         '2313.HK', '2319.HK', '2331.HK', '2388.HK', '2628.HK',
+        '9868.HK', '9866.HK', '9961.HK', '9626.HK', '6618.HK',
+        '0268.HK', '3888.HK', '0772.HK', '1347.HK', '0285.HK',
+        '2333.HK', '9992.HK', '6160.HK', '1801.HK', '3692.HK',
+        '1088.HK', '2899.HK', '1378.HK', '1919.HK', '2601.HK',
     ],
     'US': [
         'AAPL', 'MSFT', 'NVDA', 'GOOGL', 'AMZN',
@@ -90,6 +103,14 @@ MARKET_UNIVERSE = {
         'LOW', 'NKE', 'SBUX', 'TGT', 'BKNG',
         'CVX', 'COP', 'SLB', 'NEE', 'DUK',
         'DIS', 'CMCSA', 'TMUS', 'VZ', 'T',
+        'PLTR', 'SMCI', 'APP', 'COIN', 'MSTR',
+        'ARM', 'CRWD', 'PANW', 'SNOW', 'NET',
+        'DDOG', 'MDB', 'SHOP', 'UBER', 'ANET',
+        'MU', 'MRVL', 'KLAC', 'LRCX', 'ASML',
+        'TSM', 'DELL', 'VST', 'CEG', 'GEV',
+        'HOOD', 'SOFI', 'DASH', 'ABNB', 'MELI',
+        'SPOT', 'TTD', 'SNPS', 'CDNS', 'FTNT',
+        'ZS', 'PYPL', 'PH', 'ETN', 'URI',
     ],
 }
 
@@ -188,60 +209,105 @@ class LGBMAlphaEngine:
         total = len(tickers) + (len(extra_datasets) if extra_datasets else 0)
         done = 0
 
-        def _report(stage):
+        def _report(stage, cur_done=None, cur_tot=None):
             if progress_cb:
-                progress_cb(stage, done, total)
+                progress_cb(stage, done if cur_done is None else cur_done, total if cur_tot is None else cur_tot)
 
-        for ticker in tickers:
-            _report(f'拉取 {market} 真实行情：{ticker}')
-            try:
-                bars = _fetch_yahoo_bars(ticker, range_str='5y')
-                if len(bars) >= 120:
-                    df = bars_frame(bars)
-                    feats = alpha158(df)
-                    # Strictly forward label: future `horizon`-day return from close[t] to close[t+horizon]
-                    fwd = df['close'].shift(-horizon) / df['close'] - 1.0
-                    feats['__label__'] = fwd.clip(-0.35, 0.35)
-                    feats['__symbol__'] = ticker
-                    feats['__date__'] = df.index
-                    # Drop warmup rows (first 60) and rows without future label
-                    valid = feats.iloc[60:].dropna(subset=['__label__'])
-                    if len(valid) >= 40:
-                        frames.append(valid)
-                        used_tickers.append(ticker)
-            except Exception:
-                pass
-            done += 1
-            time.sleep(0.15)
+        short_h = max(1, min(2, horizon))
+        max_h = max(horizon, short_h)
+        full_data = None
+        universe_total = None
+        latest_items = None
+        try:
+            from full_market import build_full_market_dataset
+            full_data = build_full_market_dataset(market, horizon=horizon, progress_cb=_report)
+        except Exception:
+            full_data = None
 
-        if extra_datasets:
-            for sym, bars in extra_datasets:
-                _report(f'合并工作区数据集：{sym}')
+        if full_data is not None:
+            all_df = full_data['panel']
+            used_tickers = list(full_data['symbols'])
+            universe_total = int(full_data.get('universeTotal') or len(used_tickers))
+            latest_items = full_data.get('latestItems') or []
+        else:
+            # Fallback to representative universe when full universe directory is not exported yet
+            cached_stocks = {}
+            panel_cache = self.model_dir / 'panels' / f'{market}_5y.json'
+            if panel_cache.exists():
                 try:
-                    if len(bars) >= 120:
+                    if (time.time() - panel_cache.stat().st_mtime) / 3600.0 < 18:
+                        cached_stocks = (json.loads(panel_cache.read_text(encoding='utf-8')).get('stocks') or {})
+                except Exception:
+                    cached_stocks = {}
+
+            def _fetch_ticker(ticker):
+                if ticker in cached_stocks and len(cached_stocks[ticker]) >= 120:
+                    return ticker, cached_stocks[ticker]
+                try:
+                    bars = _fetch_yahoo_bars(ticker, range_str='5y', timeout=12)
+                    return ticker, bars if len(bars) >= 120 else None
+                except Exception:
+                    return ticker, None
+
+            _report(f'并发拉取 {market} 活跃股票池历史日线（{len(tickers)} 只）...')
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for ticker, bars in pool.map(_fetch_ticker, tickers):
+                    done += 1
+                    if done % 10 == 0:
+                        _report(f'已处理 {market} 股票日线与 Alpha158 因子：{done}/{len(tickers)}')
+                    if not bars:
+                        continue
+                    try:
                         df = bars_frame(bars)
                         feats = alpha158(df)
-                        fwd = df['close'].shift(-horizon) / df['close'] - 1.0
-                        feats['__label__'] = fwd.clip(-0.35, 0.35)
-                        feats['__symbol__'] = sym
+                        fwd_main = (df['close'].shift(-horizon) / df['close'] - 1.0).clip(-0.35, 0.35)
+                        fwd_short = (df['close'].shift(-short_h) / df['close'] - 1.0).clip(-0.25, 0.25)
+                        feats['__label_raw__'] = fwd_main
+                        feats['__label_short__'] = fwd_short
+                        feats['__symbol__'] = ticker
                         feats['__date__'] = df.index
-                        valid = feats.iloc[60:].dropna(subset=['__label__'])
+                        valid = feats.iloc[60:].dropna(subset=['__label_raw__', '__label_short__'])
                         if len(valid) >= 40:
                             frames.append(valid)
-                            used_tickers.append(sym)
-                except Exception:
-                    pass
-                done += 1
+                            used_tickers.append(ticker)
+                    except Exception:
+                        pass
 
-        if len(frames) < 3:
-            raise RuntimeError(f'{market} 可用真实训练股票不足（仅 {len(frames)} 只），请检查网络后重试')
+            if extra_datasets:
+                for sym, bars in extra_datasets:
+                    _report(f'合并工作区数据集：{sym}')
+                    try:
+                        if len(bars) >= 120:
+                            df = bars_frame(bars)
+                            feats = alpha158(df)
+                            fwd_main = (df['close'].shift(-horizon) / df['close'] - 1.0).clip(-0.35, 0.35)
+                            fwd_short = (df['close'].shift(-short_h) / df['close'] - 1.0).clip(-0.25, 0.25)
+                            feats['__label_raw__'] = fwd_main
+                            feats['__label_short__'] = fwd_short
+                            feats['__symbol__'] = sym
+                            feats['__date__'] = df.index
+                            valid = feats.iloc[60:].dropna(subset=['__label_raw__', '__label_short__'])
+                            if len(valid) >= 40:
+                                frames.append(valid)
+                                used_tickers.append(sym)
+                    except Exception:
+                        pass
+                    done += 1
 
-        _report(f'训练 {market} LightGBM (Alpha158)...')
-        all_df = pd.concat(frames, ignore_index=True)
+            if len(frames) < 3:
+                raise RuntimeError(f'{market} 可用真实训练股票不足（仅 {len(frames)} 只），请检查网络后重试')
+            all_df = pd.concat(frames, ignore_index=True)
+
+        _report(f'训练 {market} 全市场 LightGBM ({len(used_tickers)} 只股票)...')
         all_df = all_df.sort_values('__date__').reset_index(drop=True)
+        # Cross-sectional demeaned multi-horizon excess return target (2d + 5d blend, strictly same-date demean)
+        cs_main = all_df['__label_raw__'] - all_df.groupby('__date__')['__label_raw__'].transform('mean')
+        cs_short = all_df['__label_short__'] - all_df.groupby('__date__')['__label_short__'].transform('mean')
+        all_df['__target__'] = (0.70 * cs_main + 0.30 * cs_short).astype(np.float32)
+
         unique_dates = np.sort(all_df['__date__'].unique())
         split_idx = int(len(unique_dates) * 0.8)
-        embargo_idx = max(1, split_idx - horizon)
+        embargo_idx = max(1, split_idx - max_h)
         train_cutoff = unique_dates[embargo_idx]
         val_start = unique_dates[split_idx]
 
@@ -249,25 +315,27 @@ class LGBMAlphaEngine:
         val_df = all_df[all_df['__date__'] >= val_start]
 
         X_train = train_df[FEATURE_NAMES].values.astype(np.float32)
-        y_train = train_df['__label__'].values.astype(np.float32)
+        y_train = train_df['__target__'].values.astype(np.float32)
         X_val = val_df[FEATURE_NAMES].values.astype(np.float32)
-        y_val = val_df['__label__'].values.astype(np.float32)
+        y_val_target = val_df['__target__'].values.astype(np.float32)
+        y_val = val_df['__label_raw__'].values.astype(np.float32)
 
         dtrain = lgb.Dataset(X_train, label=y_train, feature_name=FEATURE_NAMES)
-        dval = lgb.Dataset(X_val, label=y_val, feature_name=FEATURE_NAMES, reference=dtrain)
+        dval = lgb.Dataset(X_val, label=y_val_target, feature_name=FEATURE_NAMES, reference=dtrain)
 
         params = {
-            'objective': 'regression',
-            'metric': 'l2',
+            'objective': 'huber',
+            'alpha': 0.03,
+            'metric': 'huber',
             'learning_rate': 0.03,
             'num_leaves': 31,
             'max_depth': 6,
-            'min_data_in_leaf': 50,
-            'feature_fraction': 0.7,
+            'min_data_in_leaf': 60,
+            'feature_fraction': 0.65,
             'bagging_fraction': 0.8,
             'bagging_freq': 5,
-            'lambda_l1': 1.0,
-            'lambda_l2': 5.0,
+            'lambda_l1': 1.5,
+            'lambda_l2': 6.0,
             'verbose': -1,
             'seed': 42,
             'n_jobs': 4,
@@ -312,12 +380,62 @@ class LGBMAlphaEngine:
             for i in top_idx if gains[i] > 0
         ]
 
+        # Generate full-market live cross-sectional ranking across ALL valid stocks in the market
+        ranked_count = 0
+        if latest_items:
+            _report(f'生成 {market} 全市场 {len(latest_items)} 只股票横截面 AI 排名...')
+            X_lat = np.vstack([it['x'] for it in latest_items]).astype(np.float32)
+            preds_lat = booster.predict(X_lat, num_iteration=booster.best_iteration)
+            pct_ranks = pd.Series(preds_lat).rank(pct=True).values
+            ranked_list = []
+            as_of_max = max((it['asOfDate'] for it in latest_items), default=str(pd.Timestamp(val_df['__date__'].max()).date()))
+            for it, pr, rk_pct in zip(latest_items, preds_lat, pct_ranks):
+                sc = round(float(rk_pct * 100.0), 2)
+                ranked_list.append({
+                    'ticker': it['symbol'],
+                    'symbol': it['symbol'],
+                    'name': it.get('name', it['symbol']),
+                    'close': round(float(it['close']), 4),
+                    'vol20': round(float(it['vol20']), 5),
+                    'lgbmPred': round(float(pr), 6),
+                    'gruPred': None,
+                    'aiScore': sc,
+                    'fundamentalScore': None,
+                    'ensembleScore': sc,
+                })
+            ranked_list.sort(key=lambda x: (x['ensembleScore'], x['lgbmPred']), reverse=True)
+            for idx_r, item in enumerate(ranked_list):
+                item['rank'] = idx_r + 1
+            top_k_default = 8
+            top_slice = ranked_list[:top_k_default]
+            inv_vols = {x['symbol']: 1.0 / max(0.008, float(x['vol20'] or 0.02)) for x in top_slice}
+            inv_sum = sum(inv_vols.values()) or 1.0
+            for item in ranked_list:
+                item['targetWeight'] = round(inv_vols[item['symbol']] / inv_sum, 6) if item['symbol'] in inv_vols else 0.0
+            ranked_count = len(ranked_list)
+            rk_snapshot = {
+                'market': market,
+                'asOfDate': as_of_max,
+                'generatedAt': datetime.now(timezone.utc).isoformat(),
+                'weighting': 'inv_vol',
+                'topK': top_k_default,
+                'nDrop': 2,
+                'universeScope': 'full_market',
+                'totalRanked': ranked_count,
+                'models': ['LightGBM-Alpha158-FullMarket'],
+                'neutralized': True,
+                'rankings': ranked_list,
+            }
+            (self.model_dir / f'rankings_{market}.json').write_text(json.dumps(rk_snapshot, ensure_ascii=False), encoding='utf-8')
+
         meta = {
             'market': market,
             'horizon': horizon,
             'trainedAt': datetime.now(timezone.utc).isoformat(),
-            'symbols': used_tickers,
             'symbolCount': len(used_tickers),
+            'universeTotal': universe_total or len(used_tickers),
+            'fullMarketRankedCount': ranked_count or len(used_tickers),
+            'symbols': used_tickers[:200],
             'trainSamples': int(len(train_df)),
             'valSamples': int(len(val_df)),
             'trainPeriod': [str(pd.Timestamp(train_df['__date__'].min()).date()), str(pd.Timestamp(train_cutoff).date())],

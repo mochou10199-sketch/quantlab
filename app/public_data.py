@@ -12,6 +12,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from settings import QUOTE_HTTP_ATTEMPTS,QUOTE_HTTP_TIMEOUT_SECONDS,QUOTE_REQUEST_MIN_INTERVAL_SECONDS
 
 MARKETS = {
@@ -45,15 +46,19 @@ def iso_now():return datetime.now(timezone.utc).isoformat()
 class PublicData:
     def __init__(self):
         self.lock=threading.Lock()
-        self.last_request=0
+        self.host_locks={}
+        self.last_request={}
         self.memory={}
 
-    def request(self,url,json_data=True,encoding='utf-8',maximum=12000000,timeout=12,attempts=2,minimum_interval=0.35):
-        # Shared pacing for UI-triggered and background scans, with finite network timeouts.
+    def request(self,url,json_data=True,encoding='utf-8',maximum=12000000,timeout=12,attempts=2,minimum_interval=0.12):
+        # Per-host pacing so quote polling, history, and fundamentals never block one another.
+        host=urllib.parse.urlparse(url).netloc
         with self.lock:
-            pause=max(0,minimum_interval-(time.monotonic()-self.last_request))
+            hlock=self.host_locks.setdefault(host,threading.Lock())
+        with hlock:
+            pause=max(0,minimum_interval-(time.monotonic()-self.last_request.get(host,0)))
             if pause:time.sleep(pause)
-            self.last_request=time.monotonic()
+            self.last_request[host]=time.monotonic()
         for attempt in range(attempts):
             try:
                 req=urllib.request.Request(url,headers={'User-Agent':'Mozilla/5.0 QuantLab/0.3 (local research)', 'Referer':'https://finance.sina.com.cn/'})
@@ -118,8 +123,7 @@ class PublicData:
 
     def quote(self,stock):
         market,symbol=stock['market'],stock['symbol']
-        if market=='US':return self.yahoo(stock,quote_only=True,fast=True)['quote']
-        code=symbol if market=='CN' else 'hk'+symbol
+        code=symbol if market=='CN' else ('hk'+symbol if market=='HK' else 'us'+symbol)
         try:
             raw=self.request('https://qt.gtimg.cn/q='+urllib.parse.quote(code),False,'gbk',timeout=QUOTE_HTTP_TIMEOUT_SECONDS,attempts=QUOTE_HTTP_ATTEMPTS,minimum_interval=QUOTE_REQUEST_MIN_INTERVAL_SECONDS)
             return self.parse_tencent(stock,raw)
@@ -131,11 +135,19 @@ class PublicData:
         if len(fields)<34 or finite(fields[3])is None or finite(fields[3])<=0:raise DataUnavailable('股票报价为空')
         stamp=fields[30]
         try:
-            parsed=datetime.strptime(stamp,'%Y%m%d%H%M%S'if stock['market']=='CN'else'%Y/%m/%d %H:%M:%S')
+            if stock['market']=='CN':
+                as_of=datetime.strptime(stamp,'%Y%m%d%H%M%S').replace(tzinfo=timezone(timedelta(hours=8))).isoformat()
+            elif stock['market']=='HK':
+                as_of=datetime.strptime(stamp,'%Y/%m/%d %H:%M:%S').replace(tzinfo=timezone(timedelta(hours=8))).isoformat()
+            else:
+                as_of=datetime.strptime(stamp,'%Y-%m-%d %H:%M:%S').replace(tzinfo=ZoneInfo('America/New_York')).astimezone(timezone.utc).isoformat()
         except ValueError:raise DataUnavailable('行情缺少有效时间戳')from None
-        quote = {'price':finite(fields[3]),'previousClose':finite(fields[4]),'changePct':finite(fields[32]),'pe':finite(fields[39])if len(fields)>39 else None,'pb':finite(fields[46])if stock['market']=='CN'and len(fields)>46 else None,'asOf':parsed.replace(tzinfo=timezone(timedelta(hours=8))).isoformat(),'fetchedAt':iso_now(),'realtimeCertified':False,'source':'腾讯财经公开报价','sourceUrl':SOURCE_URLS['quote'],'currency':stock['currency']}
+        pb_val=finite(fields[46])if stock['market']=='CN'and len(fields)>46 else(finite(fields[51])if stock['market']=='US'and len(fields)>51 else None)
+        quote = {'price':finite(fields[3]),'previousClose':finite(fields[4]),'changePct':finite(fields[32]),'pe':finite(fields[39])if len(fields)>39 else None,'pb':pb_val,'asOf':as_of,'fetchedAt':iso_now(),'realtimeCertified':False,'source':'腾讯财经公开报价','sourceUrl':SOURCE_URLS['quote'],'currency':stock['currency']}
+        if len(fields)>2 and fields[2]:quote['tencentCode']=fields[2].strip()
         get=lambda index: finite(fields[index]) if index<len(fields) else None
-        quote.update(open=get(5),high=get(33),low=get(34),change=get(31),volume=get(36),volumeUnit='手' if stock['market']=='CN' else '股',amount=get(37),amountUnit='万元' if stock['market']=='CN' else stock['currency'],turnoverPct=get(38) if stock['market']=='CN' else None,amplitudePct=get(43),marketCap=get(45),marketCapUnit='亿元' if stock['market']=='CN' else '亿港元',orderBook={'bids':[],'asks':[],'volumeUnit':'手','source':'腾讯公开报价快照'})
+        cap_unit='亿元' if stock['market']=='CN' else ('亿港元' if stock['market']=='HK' else '亿美元')
+        quote.update(open=get(5),high=get(33),low=get(34),change=get(31),volume=get(36),volumeUnit='手' if stock['market']=='CN' else '股',amount=get(37),amountUnit='万元' if stock['market']=='CN' else stock['currency'],turnoverPct=get(38) if stock['market']in ('CN','US') else None,amplitudePct=get(43),marketCap=get(45),marketCapUnit=cap_unit,orderBook={'bids':[],'asks':[],'volumeUnit':'手' if stock['market']=='CN' else '股','source':'腾讯公开报价快照'})
         if stock['market']=='CN':
             for side,start in [('bids',9),('asks',19)]:
                 for level in range(5):
@@ -145,9 +157,9 @@ class PublicData:
 
     def batch_quotes(self,stocks):
         if not stocks:return {}
-        codes=[s['symbol']if s['market']=='CN'else'hk'+s['symbol']for s in stocks]
+        codes=[s['symbol']if s['market']=='CN'else('hk'+s['symbol']if s['market']=='HK'else'us'+s['symbol'])for s in stocks]
         raw=self.request('https://qt.gtimg.cn/q='+','.join(codes),False,'gbk',timeout=QUOTE_HTTP_TIMEOUT_SECONDS,attempts=QUOTE_HTTP_ATTEMPTS,minimum_interval=QUOTE_REQUEST_MIN_INTERVAL_SECONDS);values={}
-        lines={m.group(1):m.group(0)for m in re.finditer(r'v_([a-z0-9]+)="[^"]*"',raw)}
+        lines={m.group(1):m.group(0)for m in re.finditer(r'v_([^=]+)="[^"]*"',raw)}
         for stock,code in zip(stocks,codes):
             try:values[(stock['market'],stock['symbol'])]=self.parse_tencent(stock,lines.get(code,''))
             except DataUnavailable:pass
@@ -210,15 +222,35 @@ class PublicData:
 
     def tencent_history(self,symbol):
         url='https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?'+urllib.parse.urlencode({'param':symbol+',day,,,260,qfq'})
-        value=self.request(url);data=(value.get('data')or{}).get(symbol)or{};adjusted=bool(data.get('qfqday'));bars=[]
+        value=self.request(url);data=(value.get('data')or{}).get(symbol)or{};adjusted=bool(data.get('qfqday'));bars=[];ohlcv=[]
         for row in data.get('qfqday')or data.get('day')or[]:
             if len(row)<6:continue
-            close=finite(row[2]);day=str(row[0])
+            o,close,h,l,vol=finite(row[1]),finite(row[2]),finite(row[3]),finite(row[4]),finite(row[5])
+            day=str(row[0])[:10]
             try:datetime.strptime(day,'%Y-%m-%d')
             except ValueError:continue
-            if close is not None and close>0:bars.append({'date':day,'close':close,'volume':finite(row[5])})
+            if close is not None and close>0:
+                vol_shares=(vol*100.0 if (vol is not None and symbol.startswith(('sh','sz','bj'))) else vol)
+                bars.append({'date':day,'close':close,'volume':vol_shares})
+                if all(x is not None for x in (o,h,l,close,vol_shares)) and min(o,h,l,close)>0 and vol_shares>=0 and h>=max(o,close) and l<=min(o,close):
+                    ohlcv.append({'date':day,'open':o,'high':h,'low':l,'close':close,'volume':vol_shares})
         if not bars:raise DataUnavailable('腾讯未提供有效历史日线')
-        return {'bars':bars,'source':'腾讯财经'+('前复权' if adjusted else '未复权')+'日线（企业行动可能影响趋势）','sourceUrl':'https://gu.qq.com/'+symbol}
+        return {'bars':bars,'ohlcv':ohlcv,'source':'腾讯财经'+('前复权' if adjusted else '未复权')+'日线（企业行动可能影响趋势）','sourceUrl':'https://gu.qq.com/'+symbol}
+
+    def tencent_ohlcv(self,stock,tencent_code=None):
+        market,sym=stock['market'],stock['symbol']
+        if market=='CN':
+            if sym.startswith('bj'):return self.sina_history(stock)
+            code=sym
+        elif market=='HK':
+            code='hk'+sym
+        else:
+            if not tencent_code:
+                q=self.quote(stock)
+                tencent_code=q.get('tencentCode')
+            if not tencent_code:raise DataUnavailable('缺少美股代码映射')
+            code='us'+tencent_code
+        return self.tencent_history(code)
 
     def history(self,stock):
         # Yahoo has no dependable .BJ history; do not map Beijing symbols to another exchange.
@@ -242,14 +274,19 @@ class PublicData:
             except DataUnavailable:
                 if history:return history
                 raise
-            rows=(value.get('data')or{}).get('klines')or[];bars=[]
+            rows=(value.get('data')or{}).get('klines')or[];bars=[];ohlcv=[]
             for row in rows:
-                fields=row.split(',');close=finite(fields[2]);volume=finite(fields[5])
-                if close is not None and close>0:bars.append({'date':fields[0],'close':close,'volume':volume})
+                fields=row.split(',')
+                if len(fields)<6:continue
+                o,c,h,l,v=finite(fields[1]),finite(fields[2]),finite(fields[3]),finite(fields[4]),finite(fields[5])
+                if c is not None and c>0:
+                    bars.append({'date':fields[0],'close':c,'volume':v})
+                    if all(x is not None for x in (o,h,l,c,v)) and min(o,h,l,c)>0 and v>=0 and h>=max(o,c) and l<=min(o,c):
+                        ohlcv.append({'date':fields[0],'open':o,'high':h,'low':l,'close':c,'volume':v})
             if not bars:
                 if history:return history
                 raise DataUnavailable('无历史日线')
-            return {'bars':bars,'source':'东方财富前复权日线','sourceUrl':'https://quote.eastmoney.com/'}
+            return {'bars':bars,'ohlcv':ohlcv,'source':'东方财富前复权日线','sourceUrl':'https://quote.eastmoney.com/'}
 
     def statement_rows(self,report,filter_expression,page_size=300):
         url='https://datacenter.eastmoney.com/securities/api/data/v1/get?'+urllib.parse.urlencode({'reportName':report,'columns':'ALL','filter':filter_expression,'pageNumber':1,'pageSize':page_size,'sortColumns':'' if report.endswith('ORGPROFILE') else 'REPORT_DATE','sortTypes':-1,'source':'F10','client':'PC'})

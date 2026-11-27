@@ -72,7 +72,7 @@ async function renewPotentialSubscription(){
 function schedulePotentialAuto(){renewPotentialSubscription().catch(e=>toast(e.message));}
 
 
-const stockBrowserState={market:'CN',search:'',page:1,limit:50,rows:[],markets:[],auto:true,request:0,lastDirectoryCheck:0,detailSymbol:null,detailRequest:0};
+const stockBrowserState={market:'CN',search:'',sort:'score',page:1,limit:50,rows:[],markets:[],auto:true,request:0,lastDirectoryCheck:0,detailSymbol:null,detailRequest:0,quickRefreshKey:'',autoAnalyzeKey:''};
 const initialStockBrowserState=JSON.stringify(stockBrowserState);
 window.addEventListener('workspace-reset',()=>{const request=stockBrowserState.request+1,detailRequest=stockBrowserState.detailRequest+1;for(const key of Object.keys(stockBrowserState))delete stockBrowserState[key];Object.assign(stockBrowserState,JSON.parse(initialStockBrowserState),{request,detailRequest});document.querySelector('#stock-detail-dialog')?.remove();});
 async function allStocksPage(){
@@ -83,11 +83,12 @@ async function allStocksPage(){
   const data=await api('/api/potential/markets');if(token!==state.pageToken)return;
   stockBrowserState.markets=data.markets;stockBrowserState.sessions=(await api('/api/trading/rules')).markets;if(token!==state.pageToken)return;stockBrowserState.lastDirectoryCheck=Date.now();
   $('#content').innerHTML=heading('LIVE MARKET BOARD','全市场行情大屏','点击市场，浏览对应市场的完整股票目录。行情保留真实来源和报价时间，未取得的信息保持缺失。')+
-  `<section class="panel stock-directory-control"><div class="stock-market-tabs" id="stock-market-tabs" aria-label="选择股票市场"></div><div class="toolbar"><button id="stock-sync-directory">↻ 更新所选市场目录</button><button id="stock-refresh-list">刷新本页信息</button><button id="stock-analyze-page">研判本页</button><button id="stock-analyze-all">研判整个市场</button><label class="potential-auto"><input id="stock-auto-update" type="checkbox" ${stockBrowserState.auto?'checked':''}> 自动更新本页报价</label></div><p class="footer-note">目录按数据源覆盖范围完整分页展示。本页报价目标每 1 秒抓取，页面每 5 秒读取结果；不代表全市场逐笔实时。目录同步成功后才替换旧目录。</p><div id="stock-directory-status" class="mini-label" role="status"></div></section><div id="stock-directory-stats"></div><section class="panel"><div class="panel-head"><h2 id="stock-list-title">股票列表</h2><span class="pill">真实来源 · 缺失不补造</span></div><form class="stock-directory-filter" id="stock-directory-search"><div class="field"><label for="stock-search-query">搜索名称或代码</label><input id="stock-search-query" value="${escape(stockBrowserState.search)}" maxlength="100" placeholder="搜索所选市场，如 茅台、600519、腾讯、AAPL"></div><div class="field"><label for="stock-page-size">每页数量</label><select id="stock-page-size"><option value="25" ${stockBrowserState.limit===25?'selected':''}>25 只</option><option value="50" ${stockBrowserState.limit===50?'selected':''}>50 只</option><option value="100" ${stockBrowserState.limit===100?'selected':''}>100 只</option></select></div><button type="submit">搜索</button><button type="button" id="stock-clear-search">显示全部</button></form><div id="all-stock-table">${empty('正在读取真实股票目录…')}</div><div id="all-stock-pagination"></div></section>`;
+  `<section class="panel stock-directory-control"><div class="stock-market-tabs" id="stock-market-tabs" aria-label="选择股票市场"></div><div class="toolbar"><button id="stock-sync-directory">↻ 更新所选市场目录</button><button id="stock-refresh-list">刷新本页信息</button><button id="stock-analyze-page">研判本页</button><button id="stock-analyze-all">研判整个市场</button><label class="potential-auto"><input id="stock-auto-update" type="checkbox" ${stockBrowserState.auto?'checked':''}> 自动更新本页报价与研判</label></div><p class="footer-note">目录按数据源覆盖范围完整分页展示。本页报价目标每 1 秒抓取，翻页时自动并发补齐本页日线与财报研判；不代表全市场逐笔实时。</p><div id="stock-directory-status" class="mini-label" role="status"></div></section><div id="stock-directory-stats"></div><section class="panel"><div class="panel-head"><h2 id="stock-list-title">股票列表</h2><span class="pill">真实来源 · 缺失不补造</span></div><form class="stock-directory-filter" id="stock-directory-search"><div class="field"><label for="stock-search-query">搜索名称或代码</label><input id="stock-search-query" value="${escape(stockBrowserState.search)}" maxlength="100" placeholder="搜索所选市场，如 茅台、600519、腾讯、AAPL"></div><div class="field"><label for="stock-sort">排序方式</label><select id="stock-sort"><option value="score" ${stockBrowserState.sort==='score'?'selected':''}>已研判 / 评分优先</option><option value="coverage" ${stockBrowserState.sort==='coverage'?'selected':''}>资料覆盖度优先</option><option value="name" ${stockBrowserState.sort==='name'?'selected':''}>按股票代码</option></select></div><div class="field"><label for="stock-page-size">每页数量</label><select id="stock-page-size"><option value="25" ${stockBrowserState.limit===25?'selected':''}>25 只</option><option value="50" ${stockBrowserState.limit===50?'selected':''}>50 只</option><option value="100" ${stockBrowserState.limit===100?'selected':''}>100 只</option></select></div><button type="submit">搜索</button><button type="button" id="stock-clear-search">显示全部</button></form><div id="all-stock-table">${empty('正在读取真实股票目录…')}</div><div id="all-stock-pagination"></div></section>`;
   setupStockDetail();
   drawStockMarketTabs();
-  $('#stock-directory-search').onsubmit=e=>{e.preventDefault();stockBrowserState.search=$('#stock-search-query').value.trim();stockBrowserState.limit=Number($('#stock-page-size').value);stockBrowserState.page=1;loadAllStocks().catch(e=>toast(e.message));};
+  $('#stock-directory-search').onsubmit=e=>{e.preventDefault();stockBrowserState.search=$('#stock-search-query').value.trim();stockBrowserState.sort=$('#stock-sort').value;stockBrowserState.limit=Number($('#stock-page-size').value);stockBrowserState.page=1;loadAllStocks().catch(e=>toast(e.message));};
   $('#stock-clear-search').onclick=()=>{stockBrowserState.search='';stockBrowserState.page=1;$('#stock-search-query').value='';loadAllStocks().catch(e=>toast(e.message));};
+  $('#stock-sort').onchange=()=>{stockBrowserState.sort=$('#stock-sort').value;stockBrowserState.page=1;loadAllStocks().catch(e=>toast(e.message));};
   $('#stock-page-size').onchange=()=>{stockBrowserState.limit=Number($('#stock-page-size').value);stockBrowserState.page=1;loadAllStocks().catch(e=>toast(e.message));};
   $('#stock-refresh-list').onclick=()=>loadAllStocks().catch(e=>toast(e.message));
   $('#stock-auto-update').onchange=()=>{stockBrowserState.auto=$('#stock-auto-update').checked;renewStockBrowser().catch(e=>toast(e.message));};
@@ -112,8 +113,8 @@ function directoryQuoteStatus(stock){
   return Number.isFinite(age)&&age>=0&&age<=90?'近期源报价':'延迟 / 休市';
 }
 async function loadAllStocks(){
-  const token=state.pageToken,request=++stockBrowserState.request,market=stockBrowserState.market,page=stockBrowserState.page;
-  const rows=await api('/api/potential/stocks?'+new URLSearchParams({market,search:stockBrowserState.search,sort:'name',page,limit:stockBrowserState.limit}));
+  const token=state.pageToken,request=++stockBrowserState.request,market=stockBrowserState.market,page=stockBrowserState.page,sort=stockBrowserState.sort||'score';
+  const rows=await api('/api/potential/stocks?'+new URLSearchParams({market,search:stockBrowserState.search,sort,page,limit:stockBrowserState.limit}));
   if(token!==state.pageToken||request!==stockBrowserState.request||market!==stockBrowserState.market||!$('#all-stock-table'))return;
   const pages=Math.max(1,Math.ceil(rows.total/rows.limit));
   if(stockBrowserState.page>pages){stockBrowserState.page=pages;return loadAllStocks();}
@@ -129,6 +130,19 @@ async function loadAllStocks(){
   }
   document.querySelectorAll('[data-stock-research]').forEach(b=>b.onclick=()=>openStockDetail(b.dataset.stockResearch).catch(e=>toast(e.message)));
   await renewStockBrowser();
+  const qKey=`${market}:${page}:${stockBrowserState.limit}:${sort}:${stockBrowserState.search}`;
+  if(stockBrowserState.auto&&priced<rows.stocks.length&&stockBrowserState.quickRefreshKey!==qKey){
+    stockBrowserState.quickRefreshKey=qKey;
+    setTimeout(()=>{if(token===state.pageToken&&location.pathname==='/stocks'&&stockBrowserState.market===market&&stockBrowserState.page===page)loadAllStocks().catch(()=>{});},750);
+  }
+  const missing=stockBrowserState.auto?rows.stocks.filter(s=>s.score===null&&!s.analyzed_at).map(s=>s.symbol):[];
+  const aKey=missing.length?`${market}:${missing.join(',')}`:'';
+  if(missing.length&&stockBrowserState.autoAnalyzeKey!==aKey){
+    stockBrowserState.autoAnalyzeKey=aKey;
+    api('/api/potential/jobs','POST',{market,kind:'analyze',symbols:missing,replacePage:true}).then(()=>{if($('#stock-directory-status')&&location.pathname==='/stocks')$('#stock-directory-status').textContent=`正在后台并发补齐本页 ${missing.length} 只股票的日线与财报研判…`;}).catch(()=>{});
+  }else if(!missing.length&&$('#stock-directory-status')&&$('#stock-directory-status').textContent.startsWith('正在后台并发补齐本页')){
+    $('#stock-directory-status').textContent='本页股票报价、日线与财报研判均已就绪。';
+  }
 }
 
 function boardNumber(value,unit=''){return value==null||!Number.isFinite(Number(value))?'—':Number(value).toLocaleString('zh-CN',{maximumFractionDigits:2})+(unit?' '+escape(unit):'');}

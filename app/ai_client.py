@@ -72,8 +72,11 @@ class AIClient:
                 log_dir = ROOT / 'runtime'
                 log_dir.mkdir(parents=True, exist_ok=True)
                 log_file = open(log_dir / 'ai_service.log', 'a')
+                cmd = [str(VENV_PYTHON), str(SERVICE_SCRIPT), '--port', str(self.port)]
+                if (ROOT / 'runtime' / 'ai_models' / 'hf' / 'hub').exists():
+                    cmd.append('--preload-kronos')
                 self._proc = subprocess.Popen(
-                    [str(VENV_PYTHON), str(SERVICE_SCRIPT), '--port', str(self.port)],
+                    cmd,
                     cwd=str(ROOT),
                     stdout=log_file,
                     stderr=subprocess.STDOUT,
@@ -181,6 +184,6 @@ class AIClient:
         if cached and now_t - cached[0] < cache_ttl:
             return cached[1]
         self.ensure_running(wait_seconds=4.0)
-        _, data = self._request('GET', f'/portfolio/rankings?market={market}', timeout=5.0)
+        _, data = self._request('GET', f'/portfolio/rankings?market={market}', timeout=15.0)
         self._cache[key] = (now_t, data)
         return data

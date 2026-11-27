@@ -75,17 +75,18 @@ def _train_lgbm_fold(X_tr, y_tr, X_te):
     dtrain = lgb.Dataset(X_tr[:split], label=y_tr[:split], feature_name=FEATURE_NAMES)
     dval = lgb.Dataset(X_tr[split:], label=y_tr[split:], feature_name=FEATURE_NAMES, reference=dtrain)
     params = {
-        'objective': 'regression',
-        'metric': 'l2',
-        'learning_rate': 0.04,
+        'objective': 'huber',
+        'alpha': 0.03,
+        'metric': 'huber',
+        'learning_rate': 0.035,
         'num_leaves': 31,
         'max_depth': 6,
-        'min_data_in_leaf': 40,
-        'feature_fraction': 0.7,
+        'min_data_in_leaf': 50,
+        'feature_fraction': 0.65,
         'bagging_fraction': 0.8,
         'bagging_freq': 5,
-        'lambda_l1': 1.0,
-        'lambda_l2': 5.0,
+        'lambda_l1': 1.5,
+        'lambda_l2': 6.0,
         'verbose': -1,
         'seed': 42,
         'n_jobs': 4,
@@ -223,7 +224,8 @@ def run_walk_forward_portfolio(
 
     X_all = panel[FEATURE_NAMES].values.astype(np.float32)
     y_all = panel['__excess_fwd__'].values.astype(np.float32)
-    has_label = np.isfinite(y_all)
+    y_train_all = panel['__excess_blend__'].values.astype(np.float32) if '__excess_blend__' in panel.columns else y_all
+    has_label = np.isfinite(y_all) & np.isfinite(y_train_all)
     date_col = panel['__date__'].values
 
     X_seq, seq_valid = (build_sequences(panel, GRU_FEATURES, seq_len=15) if use_gru else (None, None))
@@ -251,7 +253,7 @@ def run_walk_forward_portfolio(
         tr_mask = (date_col <= train_cutoff) & has_label
         te_mask = (date_col >= test_start_d) & (date_col <= test_end_d)
 
-        pred_l = _train_lgbm_fold(X_all[tr_mask], y_all[tr_mask], X_all[te_mask])
+        pred_l = _train_lgbm_fold(X_all[tr_mask], y_train_all[tr_mask], X_all[te_mask])
         oos_lgbm[te_mask] = pred_l
 
         if use_gru:
@@ -259,7 +261,7 @@ def run_walk_forward_portfolio(
             te_gru = te_mask & seq_valid
             pred_g = np.zeros(int(np.sum(te_mask)), dtype=np.float32)
             if np.sum(tr_gru) >= 128 and np.sum(te_gru) > 0:
-                raw_g = train_and_predict_gru(X_seq[tr_gru], y_all[tr_gru], X_seq[te_gru], epochs=6, seed=42 + f_idx)
+                raw_g = train_and_predict_gru(X_seq[tr_gru], y_train_all[tr_gru], X_seq[te_gru], epochs=6, seed=42 + f_idx)
                 # Map te_gru predictions back into te_mask positions
                 te_indices = np.flatnonzero(te_mask)
                 te_gru_indices = np.flatnonzero(te_gru)
@@ -310,13 +312,13 @@ def run_walk_forward_portfolio(
     latest_date = dates[-1]
     latest_mask = (date_col == latest_date)
     full_tr_mask = has_label
-    latest_l = _train_lgbm_fold(X_all[full_tr_mask], y_all[full_tr_mask], X_all[latest_mask])
+    latest_l = _train_lgbm_fold(X_all[full_tr_mask], y_train_all[full_tr_mask], X_all[latest_mask])
     latest_g = np.zeros(int(np.sum(latest_mask)), dtype=np.float32)
     if use_gru:
         tr_g_all = full_tr_mask & seq_valid
         te_g_lat = latest_mask & seq_valid
         if np.sum(tr_g_all) >= 128 and np.sum(te_g_lat) > 0:
-            raw_g = train_and_predict_gru(X_seq[tr_g_all], y_all[tr_g_all], X_seq[te_g_lat], epochs=8, seed=99)
+            raw_g = train_and_predict_gru(X_seq[tr_g_all], y_train_all[tr_g_all], X_seq[te_g_lat], epochs=8, seed=99)
             lat_idx = np.flatnonzero(latest_mask)
             pos_map = {idx: k for k, idx in enumerate(lat_idx)}
             for idx, val in zip(np.flatnonzero(te_g_lat), raw_g):
@@ -363,6 +365,35 @@ def run_walk_forward_portfolio(
     for item in ranked_items:
         item['targetWeight'] = target_weights.get(item['symbol'], 0.0)
 
+    # Merge with full-market rankings if available so full-market coverage is never overwritten by a smaller panel
+    rk_path = _rankings_path(market)
+    merged_rankings = ranked_items
+    if rk_path.exists():
+        try:
+            prev_rk = json.loads(rk_path.read_text(encoding='utf-8')).get('rankings') or []
+            if len(prev_rk) > len(ranked_items):
+                panel_by_sym = {x['symbol']: x for x in ranked_items}
+                combined = []
+                seen_syms = set()
+                for x in ranked_items:
+                    combined.append(x)
+                    seen_syms.add(x['symbol'])
+                for old_item in prev_rk:
+                    if old_item['symbol'] not in seen_syms:
+                        combined.append(old_item)
+                        seen_syms.add(old_item['symbol'])
+                combined.sort(key=lambda x: (x.get('ensembleScore', 0.0), x.get('lgbmPred', 0.0)), reverse=True)
+                for i_c, it_c in enumerate(combined):
+                    it_c['rank'] = i_c + 1
+                top_syms = [x['symbol'] for x in combined[:top_k]]
+                tw_map = _compute_weights(top_syms, {x['symbol']: x.get('vol20') for x in combined[:top_k]}, weighting=weighting)
+                for it_c in combined:
+                    it_c['targetWeight'] = tw_map.get(it_c['symbol'], 0.0)
+                merged_rankings = combined
+                top_items = merged_rankings[:top_k]
+        except Exception:
+            merged_rankings = ranked_items
+
     # Persist latest rankings for UI and Autopilot Top-K rotation
     ranking_snapshot = {
         'market': market,
@@ -371,11 +402,13 @@ def run_walk_forward_portfolio(
         'weighting': weighting,
         'topK': top_k,
         'nDrop': n_drop,
+        'universeScope': 'full_market' if len(merged_rankings) > len(ranked_items) else 'core_panel',
+        'totalRanked': len(merged_rankings),
         'models': ['LightGBM-Alpha158', 'PyTorch-AlphaGRU'] if use_gru else ['LightGBM-Alpha158'],
         'neutralized': neutralize,
-        'rankings': ranked_items,
+        'rankings': merged_rankings,
     }
-    _rankings_path(market).write_text(json.dumps(ranking_snapshot, ensure_ascii=False, indent=2), encoding='utf-8')
+    rk_path.write_text(json.dumps(ranking_snapshot, ensure_ascii=False), encoding='utf-8')
 
     # === Top-K / Drop-N Portfolio Simulation (Strictly Out-of-Sample) ===
     panel = panel.copy()

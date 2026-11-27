@@ -57,9 +57,23 @@ class KronosEngine:
                 dev = 'cuda:0'
             else:
                 dev = 'cpu'
+            def _load_pair():
+                cached = (HF_CACHE / 'hub').exists()
+                if cached:
+                    try:
+                        return (
+                            KronosTokenizer.from_pretrained(self.tokenizer_id, local_files_only=True),
+                            Kronos.from_pretrained(self.model_id, local_files_only=True),
+                        )
+                    except Exception:
+                        pass
+                return (
+                    KronosTokenizer.from_pretrained(self.tokenizer_id),
+                    Kronos.from_pretrained(self.model_id),
+                )
+
             try:
-                tok = KronosTokenizer.from_pretrained(self.tokenizer_id)
-                mdl = Kronos.from_pretrained(self.model_id)
+                tok, mdl = _load_pair()
                 self.param_count = int(sum(p.numel() for p in mdl.parameters()))
                 self.predictor = KronosPredictor(mdl, tok, device=dev, max_context=512)
                 self.device = dev
@@ -67,8 +81,7 @@ class KronosEngine:
                 self.load_error = None
             except Exception as exc:
                 if dev != 'cpu':
-                    tok = KronosTokenizer.from_pretrained(self.tokenizer_id)
-                    mdl = Kronos.from_pretrained(self.model_id)
+                    tok, mdl = _load_pair()
                     self.param_count = int(sum(p.numel() for p in mdl.parameters()))
                     self.predictor = KronosPredictor(mdl, tok, device='cpu', max_context=512)
                     self.device = 'cpu'

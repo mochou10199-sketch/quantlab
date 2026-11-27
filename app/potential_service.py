@@ -3,6 +3,7 @@ import re
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlparse
 from public_data import PublicData, MARKETS, DataUnavailable, iso_now
@@ -15,6 +16,8 @@ class PotentialService:
     def __init__(self,store,error_type):
         self.store,self.error_type=store,error_type
         self.provider=PublicData()
+        self.wakeup=threading.Event()
+        self.scan_executor=ThreadPoolExecutor(max_workers=6,thread_name_prefix='potential-scan')
 
     def fail(self,status,message):raise self.error_type(status,message)
 
@@ -94,8 +97,13 @@ class PotentialService:
                 market=self.validate_market(body.get('market'));kind=body.get('kind','analyze')
                 if kind not in ('sync','analyze'):self.fail(400,'任务类型非法')
                 db.execute('BEGIN IMMEDIATE')
+                replace_page=bool(body.get('replacePage'))and kind=='analyze'and body.get('scope')!='all'
                 active=db.execute("SELECT * FROM potential_jobs WHERE tenant_id=? AND market=? AND kind=? AND status IN ('queued','running') ORDER BY created_at LIMIT 1",(tenant,market,kind)).fetchone()
-                if active:self.fail(409,'该市场已有同类任务，请等待完成或停止任务')
+                if active:
+                    if replace_page and active['total']<=100:
+                        db.execute("UPDATE potential_jobs SET status='cancelled',updated_at=? WHERE id=?",(iso_now(),active['id']))
+                    else:
+                        self.fail(409,'该市场已有同类任务，请等待完成或停止任务')
                 if kind=='sync':symbols=[]
                 elif body.get('scope')=='all':
                     universe=db.execute('SELECT * FROM market_universes WHERE market=?',(market,)).fetchone()
@@ -109,6 +117,7 @@ class PotentialService:
                 if kind=='analyze'and not symbols:self.fail(409,'市场目录为空')
                 identity=identifier('scan');stamp=iso_now()
                 db.execute('INSERT INTO potential_jobs (id,tenant_id,market,kind,status,symbols,total,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)',(identity,tenant,market,kind,'queued',json.dumps(symbols),len(symbols),stamp,stamp))
+                self.wakeup.set()
                 return handler.response(202,{'id':identity,'status':'queued','total':len(symbols)})
         match=re.fullmatch(r'/api/potential/jobs/([^/]+)/cancel',path)
         if match and method=='POST':
@@ -143,7 +152,7 @@ class PotentialService:
     def process_one(self):
         with self.store.db()as db:
             db.execute('BEGIN IMMEDIATE')
-            row=db.execute("SELECT * FROM potential_jobs WHERE status IN ('queued','running') ORDER BY CASE WHEN kind='sync' THEN 0 ELSE 1 END,created_at LIMIT 1").fetchone()
+            row=db.execute("SELECT * FROM potential_jobs WHERE status IN ('queued','running') ORDER BY CASE WHEN kind='sync' THEN 0 WHEN kind='analyze' THEN 1 ELSE 2 END, CASE WHEN kind='analyze' THEN '' ELSE created_at END ASC, created_at DESC LIMIT 1").fetchone()
             if not row:return False
             job=dict(row)
             db.execute("UPDATE potential_jobs SET status='running',updated_at=? WHERE id=?",(iso_now(),job['id']))
@@ -151,6 +160,10 @@ class PotentialService:
             with self.store.db()as db:
                 current=db.execute('SELECT status FROM potential_jobs WHERE id=?',(job['id'],)).fetchone()
                 return not current or current['status']=='cancelled'
+        def higher_priority_waiting():
+            if job['kind']!='auto_scan':return False
+            with self.store.db()as db:
+                return bool(db.execute("SELECT 1 FROM potential_jobs WHERE status='queued' AND kind IN ('sync','analyze') LIMIT 1").fetchone())
         try:
             if job['kind']=='sync':
                 def progress(count,total):
@@ -165,24 +178,46 @@ class PotentialService:
                     db.execute("UPDATE potential_jobs SET status='completed',progress=?,total=?,updated_at=? WHERE id=? AND status='running'",(len(stocks),len(stocks),iso_now(),job['id']))
                 return True
             symbols=json.loads(job['symbols'])
-            for index in range(job['progress'],len(symbols)):
+            remaining=len(symbols)-job['progress']
+            chunk_size=1 if remaining<=1 else 6
+            for start in range(job['progress'],len(symbols),chunk_size):
                 if cancelled():return True
-                symbol=symbols[index]
+                if higher_priority_waiting():
+                    with self.store.db()as db:db.execute("UPDATE potential_jobs SET status='queued',current_symbol=NULL,updated_at=? WHERE id=? AND status='running'",(iso_now(),job['id']))
+                    return True
+                batch=symbols[start:start+chunk_size]
+                inputs=[]
                 with self.store.db()as db:
-                    db.execute('UPDATE potential_jobs SET current_symbol=?,updated_at=? WHERE id=?',(symbol,iso_now(),job['id']))
-                    stock=self.stock(db,job['market'],symbol)
-                    cached=db.execute('SELECT data FROM potential_cache WHERE market=? AND symbol=?',(job['market'],symbol)).fetchone()
-                try:
-                    snapshot=self.provider.snapshot(stock,json.loads(cached['data'])if cached else None)
-                    if cancelled():return True
-                    with self.store.db()as db:
-                        events=self.events(db,job['tenant_id'],job['market']);result=analyze(snapshot,events)
-                        db.execute('INSERT INTO potential_cache VALUES (?,?,?,?) ON CONFLICT(market,symbol) DO UPDATE SET data=excluded.data,fetched_at=excluded.fetched_at',(job['market'],symbol,json.dumps(snapshot,ensure_ascii=False),time.time()))
-                        self.save_result(db,job['tenant_id'],job['market'],symbol,result)
-                        failed=not bool(snapshot.get('quote'))
-                        db.execute("UPDATE potential_jobs SET progress=?,failed_count=failed_count+?,updated_at=? WHERE id=? AND status='running'",(index+1,int(failed),iso_now(),job['id']))
-                except Exception:
-                    with self.store.db()as db:db.execute("UPDATE potential_jobs SET progress=?,failed_count=failed_count+1,error=?,updated_at=? WHERE id=? AND status='running'",(index+1,'部分股票数据暂不可用；可单股重试。',iso_now(),job['id']))
+                    db.execute('UPDATE potential_jobs SET current_symbol=?,updated_at=? WHERE id=?',(batch[0],iso_now(),job['id']))
+                    for symbol in batch:
+                        try:
+                            stock=self.stock(db,job['market'],symbol)
+                            cached=db.execute('SELECT data FROM potential_cache WHERE market=? AND symbol=?',(job['market'],symbol)).fetchone()
+                            inputs.append((symbol,stock,json.loads(cached['data'])if cached else None,None))
+                        except Exception as exc:
+                            inputs.append((symbol,None,None,exc))
+                def _fetch_one(item):
+                    sym,st,prev,err=item
+                    if err is not None:return (sym,None,err)
+                    try:return (sym,self.provider.snapshot(st,prev),None)
+                    except Exception as exc:return (sym,None,exc)
+                fetched=[_fetch_one(inputs[0])] if len(inputs)==1 else list(self.scan_executor.map(_fetch_one,inputs))
+                if cancelled():return True
+                with self.store.db()as db:
+                    events=self.events(db,job['tenant_id'],job['market'])
+                    for offset,(symbol,snapshot,err) in enumerate(fetched):
+                        idx=start+offset+1
+                        if err is None and snapshot is not None:
+                            try:
+                                result=analyze(snapshot,events)
+                                db.execute('INSERT INTO potential_cache VALUES (?,?,?,?) ON CONFLICT(market,symbol) DO UPDATE SET data=excluded.data,fetched_at=excluded.fetched_at',(job['market'],symbol,json.dumps(snapshot,ensure_ascii=False),time.time()))
+                                self.save_result(db,job['tenant_id'],job['market'],symbol,result)
+                                failed=not bool(snapshot.get('quote'))
+                                db.execute("UPDATE potential_jobs SET progress=?,failed_count=failed_count+?,updated_at=? WHERE id=? AND status='running'",(idx,int(failed),iso_now(),job['id']))
+                                continue
+                            except Exception:
+                                pass
+                        db.execute("UPDATE potential_jobs SET progress=?,failed_count=failed_count+1,error=?,updated_at=? WHERE id=? AND status='running'",(idx,'部分股票数据暂不可用；可单股重试。',iso_now(),job['id']))
             with self.store.db()as db:db.execute("UPDATE potential_jobs SET status='completed',current_symbol=NULL,updated_at=? WHERE id=? AND status='running'",(iso_now(),job['id']))
         except Exception:
             with self.store.db()as db:db.execute("UPDATE potential_jobs SET status='failed',error=?,updated_at=? WHERE id=? AND status='running'",('公开接口暂不可用，已保存检查点和旧数据，请稍后重试。',iso_now(),job['id']))
@@ -191,8 +226,9 @@ class PotentialService:
     def start(self,stop):
         def work():
             while not stop.is_set():
+                self.wakeup.clear()
                 try:
                     if self.process_one():continue
                 except Exception:pass
-                stop.wait(1)
+                self.wakeup.wait(1)
         threading.Thread(target=work,daemon=True).start()

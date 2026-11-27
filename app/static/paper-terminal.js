@@ -215,7 +215,7 @@ function renderTerminalRisk(control=terminalState.control){
 }
 async function loadTerminalPool(){
  const market=terminalState.market,query=terminalState.query,request=++terminalState.request,token=state.pageToken;
- const data=await api('/api/potential/stocks?'+new URLSearchParams({market,search:query,sort:'name',page:1,limit:8}));
+ const data=await api('/api/potential/stocks?'+new URLSearchParams({market,search:query,sort:'score',page:1,limit:8}));
  if(token!==state.pageToken||market!==terminalState.market||request!==terminalState.request||!$('#terminal-stock-pool'))return;
  terminalState.rows=data.stocks;terminalState.poolMarket=market;renderTerminalPool();
  if(terminalState.subscribedMarket!==market||Date.now()-terminalState.renewedAt>20000){await api('/api/live/subscribe','POST',{market,symbols:data.stocks.map(s=>s.symbol)});terminalState.subscribedMarket=market;terminalState.renewedAt=Date.now();}

@@ -106,8 +106,8 @@ async function aiModelPage() {
         return `<div class="panel">
           <div class="panel-head"><h3>${title}（${code}）</h3><span class="badge ${info.trained ? 'confirmed' : 'pending'}">${info.trained ? '已训练' : '未训练'}</span></div>
           ${info.trained ? `
-            <p class="sub">训练样本 ${m.trainSamples} · 验证样本 ${m.valSamples} · 股票数 ${m.symbolCount}</p>
-            <p class="sub">验证区间 ${escape(m.valPeriod?.[0] || '—')} 至 ${escape(m.valPeriod?.[1] || '—')}</p>
+            <p class="sub">全市场覆盖股票 <strong>${m.symbolCount}</strong> 只${m.universeTotal ? '（目录共 ' + m.universeTotal + ' 只）' : ''} · 训练样本 ${m.trainSamples} · 验证样本 ${m.valSamples}</p>
+            <p class="sub">验证区间 ${escape(m.valPeriod?.[0] || '—')} 至 ${escape(m.valPeriod?.[1] || '—')}${m.fullMarketRankedCount ? ' · 最新全市场已评分排名 ' + m.fullMarketRankedCount + ' 只' : ''}</p>
             <div class="stats">
               ${stat('样本外 RankIC', oos.dailyRankIc == null ? '—' : oos.dailyRankIc.toFixed(4), '日均截面 RankIC')}
               ${stat('样本外 IC', oos.ic == null ? '—' : oos.ic.toFixed(4), '皮尔逊相关')}

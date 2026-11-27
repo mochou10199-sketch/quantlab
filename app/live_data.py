@@ -19,6 +19,7 @@ class LiveData:
         self.potential=potential;self.store=potential.store;self.provider=potential.provider
         self.last_quotes={};self.last_deep={};self.last_history={};self.last_directories={}
         self.feed_lock=threading.Lock();self.feed_metrics={'attempts':0,'successes':0,'failures':0,'lastAttemptAt':None,'lastSuccessAt':None,'lastSource':'公开行情组合','lastRoundTripMs':None,'lastError':None}
+        self.quote_wakeup=threading.Event()
         self.quote_executor=ThreadPoolExecutor(max_workers=QUOTE_HTTP_WORKERS,thread_name_prefix='quote-us')
     def fail(self,status,message):self.potential.fail(status,message)
     def fresh_quote(self,db,market,symbol,require_fresh=False):
@@ -27,7 +28,9 @@ class LiveData:
             if require_fresh:self.fail(409,'未取得真实报价，请先打开该股票等待自动更新')
             return None
         quote=json.loads(row['quote']);stamp=date_time(quote.get('asOf'));fetched=date_time(quote.get('fetchedAt'));now=datetime.now(timezone.utc)
-        fresh=bool(stamp and fetched and 0<=(now-stamp).total_seconds()<=90 and 0<=(now-fetched).total_seconds()<=30 and not row['error'])
+        # Public HKEX internet feeds carry a mandatory 15-minute (900s) exchange delay.
+        max_age=1800 if market=='HK' else 300
+        fresh=bool(stamp and fetched and 0<=(now-stamp).total_seconds()<=max_age and 0<=(now-fetched).total_seconds()<=30 and not row['error'])
         quote.update(attemptedAt=row['attempted_at'],error=row['error'],fresh=fresh,realtimeCertified=False)
         if require_fresh and not fresh:self.fail(409,'报价延迟、休市、断连或超过新鲜度阈值，禁止以旧报价模拟即时成交')
         return quote
@@ -46,11 +49,81 @@ class LiveData:
         else:db.execute('INSERT INTO datasets VALUES (?,?,?,?,?,?,?,?)',(identity,tenant,canonical,stock['market'],stock['currency'],source,stamp,encoded))
         db.execute('INSERT INTO dataset_sources VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(dataset_id) DO UPDATE SET fetched_at=excluded.fetched_at,content_hash=excluded.content_hash,error=NULL,checked_at=excluded.checked_at',(identity,stock['market'],stock['symbol'],history['sourceUrl'],stamp,digest,None,stamp))
         return {'id':identity,'barCount':len(bars),'symbol':canonical,'sourceUrl':history['sourceUrl'],'fetchedAt':stamp}
-    def trading_history(self,stock):
+    def trading_history(self,stock,tencent_code=None):
         try:return self.provider.yahoo(stock)
         except DataUnavailable:
-            if stock['market']=='CN':return self.provider.sina_history(stock)
+            try:return self.provider.tencent_ohlcv(stock,tencent_code=tencent_code)
+            except DataUnavailable:pass
+            if stock['market']=='CN':
+                try:return self.provider.sina_history(stock)
+                except DataUnavailable:pass
+            if stock['market'] in ('CN','HK'):
+                return self.provider.history(stock)
             raise
+
+    def export_full_universe(self):
+        from pathlib import Path
+        out_dir=Path(__file__).resolve().parent.parent/'runtime'/'ai_models'
+        out_dir.mkdir(parents=True,exist_ok=True)
+        out_file=out_dir/'universe_full.json'
+        tmp_file=out_dir/'universe_full.json.tmp'
+        with self.store.db()as db:
+            stocks=[dict(r)for r in db.execute('SELECT market,symbol,name,exchange,currency FROM market_stocks ORDER BY market,symbol')]
+            q_rows=db.execute('SELECT market,symbol,quote FROM market_quotes WHERE quote IS NOT NULL').fetchall()
+        tc_map={}
+        for r in q_rows:
+            try:
+                q=json.loads(r['quote'])
+                if q.get('tencentCode'):tc_map[(r['market'],r['symbol'])]=q['tencentCode']
+            except Exception:pass
+        by_market={'CN':[],'HK':[],'US':[]}
+        for s in stocks:
+            m=s['market']
+            if m in by_market:
+                item={'symbol':s['symbol'],'name':s['name'],'exchange':s['exchange'],'currency':s['currency']}
+                tc=tc_map.get((m,s['symbol']))
+                if tc:item['tencentCode']=tc
+                by_market[m].append(item)
+        payload={'updatedAt':iso_now(),'counts':{m:len(v)for m,v in by_market.items()},'markets':by_market}
+        tmp_file.write_text(json.dumps(payload,ensure_ascii=False),encoding='utf-8')
+        tmp_file.replace(out_file)
+        return payload['counts']
+
+    def sweep_market_quotes(self,markets=('CN','HK','US'),stop=None):
+        """High-throughput 500-symbol batch sweep across all 14,330+ directory stocks."""
+        total_saved=0
+        for market in markets:
+            if stop and stop.is_set():break
+            with self.store.db()as db:
+                stocks=[dict(r)for r in db.execute('SELECT market,symbol,name,exchange,currency,sector,source FROM market_stocks WHERE market=? ORDER BY symbol',(market,))]
+            if not stocks:continue
+            for start in range(0,len(stocks),450):
+                if stop and stop.is_set():break
+                chunk=stocks[start:start+450]
+                t0=time.monotonic()
+                try:quotes=self.provider.batch_quotes(chunk)
+                except Exception:quotes={}
+                if not quotes:continue
+                now_iso=iso_now()
+                now_utc=datetime.now(timezone.utc)
+                rows_to_write=[]
+                for st in chunk:
+                    q=quotes.get((market,st['symbol']))
+                    if not q:continue
+                    stamp=date_time(q.get('asOf'));price=q.get('price')
+                    if q.get('currency')!=st['currency']or not stamp or stamp>now_utc or not price or price<=0:continue
+                    rows_to_write.append((market,st['symbol'],json.dumps(q,ensure_ascii=False),now_iso,None))
+                if rows_to_write:
+                    with self.store.db()as db:
+                        db.executemany('INSERT INTO market_quotes VALUES (?,?,?,?,?) ON CONFLICT(market,symbol) DO UPDATE SET quote=excluded.quote,attempted_at=excluded.attempted_at,error=excluded.error',rows_to_write)
+                    total_saved+=len(rows_to_write)
+                    with self.feed_lock:
+                        self.feed_metrics['attempts']+=1;self.feed_metrics['successes']+=1
+                        self.feed_metrics['lastAttemptAt']=now_iso;self.feed_metrics['lastSuccessAt']=now_iso
+                        self.feed_metrics['lastRoundTripMs']=round((time.monotonic()-t0)*1000,3)
+        try:self.export_full_universe()
+        except Exception:pass
+        return total_saved
     def api(self,handler,db,user,path,body):
         tenant=user['tenant_id'];query=parse_qs(urlparse(handler.path).query)
         if path=='/api/live/status'and handler.command=='GET':
@@ -67,6 +140,7 @@ class LiveData:
             # Each workspace has one current view; renewal extends its lease, navigation stops old work.
             db.execute('DELETE FROM live_subscriptions WHERE tenant_id=?',(tenant,))
             for symbol in symbols:db.execute('INSERT INTO live_subscriptions VALUES (?,?,?,?,?)',(tenant,market,symbol,int(symbol==selected),time.time()+90))
+            self.quote_wakeup.set()
             return handler.response(200,{'ok':True,'symbols':symbols,'quoteIntervalSeconds':QUOTE_INTERVAL_SECONDS})
         if path=='/api/live/datasets'and handler.command=='POST':
             self.store.throttle('live-import:'+user['id'],10)
@@ -145,7 +219,17 @@ class LiveData:
             except Exception:quotes={}
             for stock in chunk:self.refresh_quote(stock,quotes.get((stock['market'],stock['symbol'])),True,attempt_started=monotonic)
         us_due=[stock for stock in due if stock['market']=='US']
-        if us_due:list(self.quote_executor.map(self.refresh_quote,us_due))
+        if us_due:
+            us_fallback=[]
+            for start in range(0,len(us_due),80):
+                chunk=us_due[start:start+80]
+                try:us_quotes=self.provider.batch_quotes(chunk)
+                except Exception:us_quotes={}
+                for stock in chunk:
+                    q=us_quotes.get(('US',stock['symbol']))
+                    if q:self.refresh_quote(stock,q,True,attempt_started=monotonic)
+                    else:us_fallback.append(stock)
+            if us_fallback:list(self.quote_executor.map(self.refresh_quote,us_fallback))
         if quotes_only:return
         for sub in subscriptions:
             key=(sub['market'],sub['symbol'])
@@ -173,14 +257,34 @@ class LiveData:
         hk_instruments.start(self.store,stop)
         def work():
             while not stop.is_set():
+                self.quote_wakeup.clear()
                 started=time.monotonic()
                 try:self.process_cycle(quotes_only=True)
                 except Exception:pass
-                stop.wait(max(.05,QUOTE_INTERVAL_SECONDS-(time.monotonic()-started)))
+                self.quote_wakeup.wait(max(.05,QUOTE_INTERVAL_SECONDS-(time.monotonic()-started)))
         def maintenance():
             while not stop.is_set():
                 try:self.process_cycle(maintenance_only=True)
                 except Exception:pass
                 stop.wait(1)
+        def full_sweep():
+            import trading_rules as tr
+            try:
+                self.export_full_universe()
+                self.sweep_market_quotes(('CN','HK','US'),stop=stop)
+            except Exception:pass
+            last_closed_sweep=time.monotonic()
+            while not stop.is_set():
+                stop.wait(20)
+                if stop.is_set():break
+                try:
+                    open_mkts=[m for m in ('CN','HK','US') if tr.session(m)['canFill']]
+                    if open_mkts:
+                        self.sweep_market_quotes(tuple(open_mkts),stop=stop)
+                    elif time.monotonic()-last_closed_sweep>=300:
+                        self.sweep_market_quotes(('CN','HK','US'),stop=stop)
+                        last_closed_sweep=time.monotonic()
+                except Exception:pass
         threading.Thread(target=work,daemon=True).start()
         threading.Thread(target=maintenance,daemon=True).start()
+        threading.Thread(target=full_sweep,daemon=True).start()

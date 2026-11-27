@@ -48,8 +48,8 @@ def load_market_bars(market, refresh=False, max_age_hours=24):
             age_hours = (time.time() - cache_path.stat().st_mtime) / 3600.0
             existing = cached.get('stocks') or {}
             existing_bench = cached.get('benchmark')
-            # Reuse cache directly if fresh and already covers expanded universe + benchmark
-            if not refresh and age_hours < max_age_hours and len(existing) >= min(40, int(len(MARKET_UNIVERSE[market]) * 0.6)) and existing_bench:
+            # Reuse cache directly if fresh and already covers at least 85% of expanded universe + benchmark
+            if not refresh and age_hours < max_age_hours and len(existing) >= int(len(MARKET_UNIVERSE[market]) * 0.85) and existing_bench:
                 return cached
         except Exception:
             existing = {}
@@ -65,7 +65,7 @@ def load_market_bars(market, refresh=False, max_age_hours=24):
             return ticker, None
 
     if missing:
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=8) as pool:
             for ticker, bars in pool.map(_fetch_one, missing):
                 if bars:
                     stocks[ticker] = bars
@@ -135,8 +135,10 @@ def build_cross_sectional_panel(market, horizon=5, neutralize=True, refresh=Fals
         feats['__volume__'] = df['volume']
         feats['__vol20__'] = df['close'].pct_change().rolling(20).std(ddof=0)
         feats['__liq20__'] = np.log((df['close'] * df['volume']).rolling(20).mean().clip(lower=1.0) + 1.0)
-        # Forward `horizon`-day return from close[t] to close[t+horizon] (used ONLY as training label)
+        # Forward `horizon`-day and short 2-day returns (used ONLY as strictly embargoed training labels)
+        short_h = max(1, min(2, horizon))
         feats['__fwd_ret__'] = (df['close'].shift(-horizon) / df['close'] - 1.0).clip(-0.35, 0.35)
+        feats['__fwd_short__'] = (df['close'].shift(-short_h) / df['close'] - 1.0).clip(-0.25, 0.25)
         # Next-day open-to-open return for realistic execution accounting
         feats['__next_open__'] = df['open'].shift(-1)
         feats['__symbol__'] = sym
@@ -149,9 +151,11 @@ def build_cross_sectional_panel(market, horizon=5, neutralize=True, refresh=Fals
     panel = pd.concat(frames, ignore_index=True)
     panel = panel.sort_values(['__date__', '__symbol__']).reset_index(drop=True)
 
-    # Cross-sectional excess forward return (strip market beta on each date)
+    # Cross-sectional excess forward return (strip market beta on each date) + multi-horizon blend
     date_mean_fwd = panel.groupby('__date__')['__fwd_ret__'].transform('mean')
+    date_mean_short = panel.groupby('__date__')['__fwd_short__'].transform('mean')
     panel['__excess_fwd__'] = panel['__fwd_ret__'] - date_mean_fwd
+    panel['__excess_blend__'] = 0.70 * panel['__excess_fwd__'] + 0.30 * (panel['__fwd_short__'] - date_mean_short)
 
     # Cross-sectional rank normalization to [-1, 1] per date (strictly same-date, zero lookahead)
     feat_cols = list(FEATURE_NAMES)

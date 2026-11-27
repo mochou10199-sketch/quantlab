@@ -135,6 +135,64 @@ class AIStrategyTests(unittest.TestCase):
             orders = db.execute('SELECT side FROM paper_orders WHERE account_id=? ORDER BY rowid', (acc_id,)).fetchall()
         self.assertEqual([o['side'] for o in orders], ['buy', 'sell'])
 
+    def test_intraday_bar_synthesis_ai_rotation_and_breakeven_lock(self):
+        from auto_trader import _atr_pct, _conviction_scale, _intraday_bars
+        bars = make_bars(30, start_price=100.0)
+        last_day = bars[-1]['date']
+        next_day = '2026-11-27'
+        q = {'price': 112.5, 'open': 110.0, 'high': 113.0, 'low': 109.5, 'volume': 5000, 'volumeUnit': '手'}
+        synth = _intraday_bars('CN', bars, q, next_day)
+        self.assertEqual(len(synth), len(bars) + 1)
+        self.assertEqual(synth[-1]['date'], next_day)
+        self.assertEqual(synth[-1]['close'], 112.5)
+        self.assertGreaterEqual(synth[-1]['high'], synth[-1]['close'])
+        self.assertLessEqual(synth[-1]['low'], synth[-1]['open'])
+        # Replacing same-day bar does not duplicate date
+        synth_same = _intraday_bars('CN', synth, {**q, 'price': 113.8, 'high': 114.0}, next_day)
+        self.assertEqual(len(synth_same), len(synth))
+        self.assertEqual(synth_same[-1]['close'], 113.8)
+        self.assertIsNotNone(_atr_pct(bars))
+        self.assertEqual((_conviction_scale(75), _conviction_scale(63), _conviction_scale(55)), (1.0, 0.8, 0.6))
+
+        # Verify AI weak-to-strong rotation & breakeven profit lock in Autopilot
+        os.environ['QUANTLAB_AI_DISABLE'] = '1'
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        srv = server.make_server(Path(tmp.name) / 'rot.db', port=0, worker=False, strict_data=True)
+        self.addCleanup(srv.server_close)
+        now_dt = datetime.now(timezone.utc)
+        day = trading.local_time('US', now_dt).date().isoformat()
+        with srv.store.db() as db:
+            uid_val = server.uid('usr')
+            tenant = server.uid('tenant')
+            db.execute('INSERT INTO users VALUES (?,?,?,?,?)', (uid_val, 'rotuser', server.password_hash('RotPass12345!'), tenant, server.now()))
+            acc_id = server.uid('paper')
+            db.execute('INSERT INTO paper_accounts VALUES (?,?,?,?,?,?,?)', (acc_id, tenant, 'US Rot', 'USD', 100000, 60000, server.now()))
+            for sym, name, pr in [('INTC', 'Intel', 100.0), ('NVDA', 'NVIDIA', 200.0)]:
+                db.execute('INSERT INTO market_stocks VALUES (?,?,?,?,?,?,?,?)', ('US', sym, name, 'NASDAQ', 'USD', None, 'test', now_dt.isoformat()))
+                ds_id = 'ds-' + sym.lower()
+                db.execute('INSERT INTO datasets VALUES (?,?,?,?,?,?,?,?)', (ds_id, tenant, 'US:' + sym, 'US', 'USD', 'test', now_dt.isoformat(), json.dumps(make_bars(75, pr))))
+                db.execute('INSERT INTO dataset_sources VALUES (?,?,?,?,?,?,?,?)', (ds_id, 'US', sym, 'https://example.org', now_dt.isoformat(), 'h', None, now_dt.isoformat()))
+                qq = {'price': pr, 'previousClose': pr, 'currency': 'USD', 'asOf': now_dt.isoformat(), 'fetchedAt': now_dt.isoformat(), 'source': 'test'}
+                db.execute('INSERT INTO market_quotes VALUES (?,?,?,?,?)', ('US', sym, json.dumps(qq), now_dt.isoformat(), None))
+            # Already holding maxPositions=1 in weak INTC
+            db.execute('INSERT INTO paper_positions VALUES (?,?,?,?)', (acc_id, 'US:INTC', 400, 40000.0))
+            cfg = {'buyScore': 65, 'maxPositionPct': 35, 'reservePct': 10, 'maxPositions': 1, 'stopLossPct': 5, 'takeProfitPct': 20, 'trailingPct': 6, 'maxDrawdownPct': 30, 'dailyLossPct': 10, 'maxDailyTrades': 20, 'intervalSeconds': 60, 'feeBps': 3, 'slippageBps': 5, 'aiMode': 'ai_fusion', 'aiBuyScore': 53, 'aiSellScore': 47}
+            db.execute('INSERT INTO paper_autopilot(account_id,tenant_id,enabled,config,status,updated_at) VALUES (?,?,?,?,?,?)', (acc_id, tenant, 1, json.dumps(cfg), 'waiting', now_dt.isoformat()))
+
+        def fake_predict(market, symbol, bars, **kw):
+            if symbol == 'INTC':
+                return {'direction': 'neutral', 'score': 51.0, 'fusedReturn': 0.002}
+            return {'direction': 'up', 'score': 82.0, 'fusedReturn': 0.038}
+
+        with patch.object(srv.ai, 'predict', side_effect=fake_predict), \
+             patch('trading_rules.session', return_value={'canFill': True, 'phase': 'continuous', 'tradeDate': day}):
+            srv.autopilot.cycle(acc_id, force=True)
+
+        with srv.store.db() as db:
+            orders = [(r['symbol'], r['side']) for r in db.execute('SELECT symbol, side FROM paper_orders WHERE account_id=? ORDER BY rowid', (acc_id,))]
+        self.assertEqual(orders, [('US:INTC', 'sell'), ('US:NVDA', 'buy')])
+
     def test_new_user_with_empty_workspace_can_enable_autopilot_when_directory_exists(self):
         os.environ['QUANTLAB_AI_DISABLE'] = '1'
         tmp = tempfile.TemporaryDirectory()

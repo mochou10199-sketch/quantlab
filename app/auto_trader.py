@@ -16,16 +16,116 @@ LIMITS=dict(buyScore=(60,95),maxPositionPct=(1,40),reservePct=(10,80),maxPositio
 AI_MODES={'potential','ai_fusion','hybrid','topk_rotation'}
 INTEGER_FIELDS={'maxPositions','maxDailyTrades','intervalSeconds'}
 MARKET={'CNY':'CN','HKD':'HK','USD':'US'}
+CORE_PRIORITY={
+    'CN':('sh600519','sh601318','sh600036','sh600030','sh601166','sh600276','sh600900','sh601012','sh601899','sh600887','sh601398','sh600028','sh601857','sh600309','sh603259','sh688256','sh688041','sh688012','sh688008','sh603019','sh601127','sz000858','sz000333','sz002594','sz300750','sz000001','sz002415','sz300059','sz000651','sz002475','sz002714','sz300015','sz002352','sz000568','sz300124','sz002371','sz300274','sz300760','sz300308','sz300502','sz300394','sz300033','sz002463','sz000977'),
+    'HK':('00700','09988','03690','00941','01299','00005','00388','01810','09618','09999','01211','02318','00939','01398','03988','00883','00857','02020','00027','00016','00001','00006','00669','02382','09888','02015','01024','00981','01093','02269','09868','09961','09626','01347','00285','09992','02899'),
+    'US':('AAPL','MSFT','NVDA','GOOGL','AMZN','META','TSLA','BRK.B','AVGO','JPM','LLY','V','UNH','XOM','MA','COST','HD','PG','JNJ','ABBV','CRM','AMD','NFLX','ORCL','KO','PEP','WMT','BAC','QCOM','AMAT','PLTR','SMCI','APP','COIN','MSTR','ARM','CRWD','PANW','SNOW','NET','MU','MRVL','ANET','TSM','DELL','VST','CEG','GEV','HOOD','UBER','SHOP'),
+}
+
+
+def _session_elapsed_fraction(market, now_dt=None):
+    t = trading.local_time(market, now_dt)
+    m = t.hour * 60 + t.minute
+    if market == 'CN':
+        if m <= 570: return 0.12
+        if m < 690: return max(0.12, (m - 570) / 240.0)
+        if m < 780: return 0.50
+        return min(1.0, max(0.50, (120 + m - 780) / 240.0))
+    if market == 'HK':
+        if m <= 570: return 0.12
+        if m < 720: return max(0.12, (m - 570) / 330.0)
+        if m < 780: return 150.0 / 330.0
+        return min(1.0, max(0.45, (150 + m - 780) / 330.0))
+    if m <= 570: return 0.12
+    return min(1.0, max(0.12, (m - 570) / 390.0))
+
+
+def _intraday_bars(market, bars, quote, trade_date):
+    """Synthesize a strictly causal intraday daily bar from live quote snapshot."""
+    if not bars or not quote or not trade_date:
+        return bars
+    price = quote.get('price')
+    if not isinstance(price, (int, float)) or not math.isfinite(price) or price <= 0:
+        return bars
+    last_date = bars[-1].get('date', '')
+    if trade_date < last_date:
+        return bars
+    prev_close = float(bars[-1]['close']) if last_date < trade_date else (float(bars[-2]['close']) if len(bars) >= 2 else float(price))
+    o = float(quote.get('open') or quote.get('previousClose') or prev_close)
+    if not math.isfinite(o) or o <= 0:
+        o = float(price)
+    h = max(float(quote.get('high') or price), o, float(price))
+    l_raw = float(quote.get('low') or price)
+    l = min(l_raw if l_raw > 0 else float(price), o, float(price))
+    recent_vols = [float(b['volume']) for b in bars[-20:] if b.get('volume') and float(b['volume']) > 0]
+    avg_vol = (sum(recent_vols) / len(recent_vols)) if recent_vols else 100000.0
+    q_vol = quote.get('volume')
+    if isinstance(q_vol, (int, float)) and math.isfinite(q_vol) and q_vol > 0:
+        raw_vol = float(q_vol) * (100.0 if quote.get('volumeUnit') == '手' else 1.0)
+        frac = _session_elapsed_fraction(market)
+        proj_vol = max(0.25 * avg_vol, min(8.0 * avg_vol, raw_vol / frac))
+    else:
+        proj_vol = avg_vol
+    live_bar = {
+        'date': trade_date,
+        'open': round(o, 4),
+        'high': round(h, 4),
+        'low': round(l, 4),
+        'close': round(float(price), 4),
+        'volume': round(proj_vol, 2),
+    }
+    if last_date == trade_date:
+        return bars[:-1] + [live_bar]
+    return bars + [live_bar]
+
+
+def _atr_pct(bars, period=14):
+    """Compute causal 14-day ATR as a fraction of latest close."""
+    if not bars or len(bars) < period + 1:
+        return None
+    tail = bars[-(period + 1):]
+    trs = []
+    for i in range(1, len(tail)):
+        h, l, c_prev = float(tail[i]['high']), float(tail[i]['low']), float(tail[i - 1]['close'])
+        if min(h, l, c_prev) <= 0:
+            continue
+        trs.append(max(h - l, abs(h - c_prev), abs(l - c_prev)) / c_prev)
+    if len(trs) < period // 2:
+        return None
+    val = sum(trs) / len(trs)
+    return val if 0.004 <= val <= 0.18 else None
+
+
+def _conviction_scale(score):
+    """Conviction-tiered position sizing multiplier for AI signals."""
+    if score >= 70.0:
+        return 1.00
+    if score >= 60.0:
+        return 0.80
+    return 0.60
+
+
+def _round_trip_cost(market, config):
+    stamp_bps = 5.0 if market == 'CN' else (20.0 if market == 'HK' else 0.2)
+    return (2.0 * float(config.get('feeBps', 3.0)) + 2.0 * float(config.get('slippageBps', 5.0)) + stamp_bps) / 10000.0
 
 class AutoTrader:
     def __init__(self,server,execute,error):
         self.server=server;self.store=server.store;self.execute=execute;self.error=error
-        self.wakeup=threading.Event();self.dirty_lock=threading.Lock();self.dirty_markets={}
+        self.wakeup=threading.Event();self.prepare_wakeup=threading.Event();self.dirty_lock=threading.Lock();self.dirty_markets={}
     def quote_committed(self,market):
         with self.dirty_lock:self.dirty_markets.setdefault(market,time.perf_counter_ns())
         self.wakeup.set()
     def event(self,db,account,kind,message,detail=None):
-        db.execute('INSERT INTO paper_auto_events(account_id,created_at,kind,message,detail) VALUES(?,?,?,?,?)',(account,iso_now(),kind,message,json.dumps(detail or{},ensure_ascii=False)))
+        stamp=iso_now();payload=json.dumps(detail or{},ensure_ascii=False)
+        if kind in ('wait','cycle'):
+            last=db.execute('SELECT id,created_at,kind,message FROM paper_auto_events WHERE account_id=? ORDER BY id DESC LIMIT 1',(account,)).fetchone()
+            if last and last['kind']==kind and last['message']==message:
+                try:
+                    if 0<=(datetime.now(timezone.utc)-datetime.fromisoformat(last['created_at'])).total_seconds()<55:
+                        db.execute('UPDATE paper_auto_events SET created_at=?,detail=? WHERE id=?',(stamp,payload,last['id']));return
+                except Exception:pass
+        db.execute('INSERT INTO paper_auto_events(account_id,created_at,kind,message,detail) VALUES(?,?,?,?,?)',(account,stamp,kind,message,payload))
     def api(self,handler,db,user,path,body):
         match=re.fullmatch(r'/api/paper/accounts/([^/]+)/autopilot',path)
         if not match:raise self.error(404,'自动交易接口不存在')
@@ -67,9 +167,9 @@ class AutoTrader:
         value['scanCoverage']={'directory':db.execute('SELECT count(*) FROM market_stocks WHERE market=?',(market,)).fetchone()[0],'analyzed':db.execute('SELECT count(*) FROM potential_results WHERE tenant_id=? AND market=?',(user['tenant_id'],market)).fetchone()[0]}
         result=handler.response(200,value)
         if handler.command=='POST':
-            self.wakeup.set();self.server.paper_events.publish(user['tenant_id'],identity)
+            self.prepare_wakeup.set();self.wakeup.set();self.server.paper_events.publish(user['tenant_id'],identity)
         return result
-    def ai_signal(self,db,tenant,market,symbol):
+    def ai_signal(self,db,tenant,market,symbol,quote=None,trade_date=None):
         ai=getattr(self.server,'ai',None)
         if not ai:return None
         row=db.execute('SELECT bars FROM datasets WHERE tenant_id=? AND symbol=? ORDER BY imported_at DESC LIMIT 1',(tenant,market+':'+symbol)).fetchone()
@@ -77,9 +177,43 @@ class AutoTrader:
         try:
             bars=json.loads(row['bars'])
             if len(bars)<20:return None
-            return ai.predict(market,symbol,bars,horizon=5,use_kronos=True,cache_ttl=180)
+            if quote and trade_date:
+                bars=_intraday_bars(market,bars,quote,trade_date)
+            return ai.predict(market,symbol,bars,horizon=5,use_kronos=True,cache_ttl=120)
         except Exception:
             return None
+    def market_regime(self,market):
+        """Evaluate index trend & momentum regime from cached 5y benchmark bars (zero critical-path blocking)."""
+        ai=getattr(self.server,'ai',None)
+        if not ai or not getattr(ai,'auto_start',False):
+            return {'regime':'bull','exposureCap':1.0,'scoreBonus':0.0}
+        now_m=time.monotonic()
+        cached=getattr(self,'_regime_cache',{}).get(market)
+        if cached and now_m-cached[0]<120:
+            return cached[1]
+        if not hasattr(self,'_regime_cache'):
+            self._regime_cache={}
+        info={'regime':'bull','exposureCap':1.0,'scoreBonus':0.0}
+        try:
+            from pathlib import Path
+            panel_file=Path(__file__).resolve().parent.parent/'runtime'/'ai_models'/'panels'/f'{market}_5y.json'
+            if panel_file.exists():
+                bench=(json.loads(panel_file.read_text(encoding='utf-8')).get('benchmark') or {}).get('bars') or []
+                closes=[float(b['close']) for b in bench[-25:] if b.get('close') and float(b['close'])>0]
+                if len(closes)>=20:
+                    last_c=closes[-1]
+                    ma20=sum(closes[-20:])/20.0
+                    ret5=(last_c/closes[-6]-1.0) if len(closes)>=6 else 0.0
+                    if last_c<ma20*0.97 and ret5<=-0.04:
+                        info={'regime':'defensive','exposureCap':0.45,'scoreBonus':5.0,'indexClose':round(last_c,2),'ma20':round(ma20,2),'ret5':round(ret5,4)}
+                    elif last_c<ma20 and ret5<=-0.015:
+                        info={'regime':'caution','exposureCap':0.70,'scoreBonus':2.0,'indexClose':round(last_c,2),'ma20':round(ma20,2),'ret5':round(ret5,4)}
+                    else:
+                        info={'regime':'bull','exposureCap':1.0,'scoreBonus':0.0,'indexClose':round(last_c,2),'ma20':round(ma20,2),'ret5':round(ret5,4)}
+        except Exception:
+            pass
+        self._regime_cache[market]=(now_m,info)
+        return info
     def topk_rankings(self,market):
         ai=getattr(self.server,'ai',None)
         if not ai:return None
@@ -88,26 +222,48 @@ class AutoTrader:
     def candidates(self,db,tenant,currency,threshold,ai_mode='potential'):
         values=[]
         seen=set()
-        if ai_mode=='topk_rotation':
-            snap=self.topk_rankings(MARKET[currency])
+        mkt=MARKET[currency]
+        if ai_mode in ('topk_rotation','ai_fusion'):
+            snap=self.topk_rankings(mkt)
             if snap and snap.get('rankings'):
-                for item in snap['rankings'][:20]:
-                    row=db.execute('SELECT * FROM market_stocks WHERE market=? AND symbol=?',(MARKET[currency],item['symbol'])).fetchone()
-                    if row:
-                        stock=dict(row);stock['_rank']=item['rank'];stock['_targetWeight']=item.get('targetWeight',0.0);stock['_ensembleScore']=item.get('ensembleScore',0.0)
-                        values.append(stock);seen.add((stock['market'],stock['symbol']))
-                if values:return values
-        for row in db.execute('SELECT s.*,r.result FROM potential_results r JOIN market_stocks s ON s.market=r.market AND s.symbol=r.symbol WHERE r.tenant_id=? AND r.market=? AND s.currency=? AND r.score>=? ORDER BY r.score DESC LIMIT 100',(tenant,MARKET[currency],currency,threshold if ai_mode!='ai_fusion' else 0)):
-            stock=dict(row);result=json.loads(stock.pop('result'));momentum=next((f['score']for f in result.get('factors',[])if f['key']=='momentum'),None)
+                limit_n=35 if ai_mode=='topk_rotation' else 25
+                for item in snap['rankings']:
+                    if len(values)>=limit_n:break
+                    row=db.execute('SELECT * FROM market_stocks WHERE market=? AND symbol=?',(mkt,item['symbol'])).fetchone()
+                    if not row:continue
+                    if mkt=='CN' and re.search(r'ST|退',(row['name'] or '').upper()):continue
+                    stock=dict(row);stock['_rank']=item['rank'];stock['_targetWeight']=item.get('targetWeight',0.0);stock['_ensembleScore']=item.get('ensembleScore',0.0)
+                    values.append(stock);seen.add((stock['market'],stock['symbol']))
+                if ai_mode=='topk_rotation' and values:return values
+        for row in db.execute('SELECT s.*,r.result FROM potential_results r JOIN market_stocks s ON s.market=r.market AND s.symbol=r.symbol WHERE r.tenant_id=? AND r.market=? AND s.currency=? AND r.score>=? ORDER BY r.score DESC LIMIT 120',(tenant,mkt,currency,threshold if ai_mode!='ai_fusion' else 0)):
+            stock=dict(row)
+            if (stock['market'],stock['symbol']) in seen:continue
+            if mkt=='CN' and re.search(r'ST|退',(stock['name'] or '').upper()):continue
+            result=json.loads(stock.pop('result'));momentum=next((f['score']for f in result.get('factors',[])if f['key']=='momentum'),None)
             if ai_mode=='ai_fusion' or (result.get('sufficient')and momentum is not None and momentum>=55):
                 values.append(stock);seen.add((stock['market'],stock['symbol']))
-            if len(values)>=20:break
-        if ai_mode=='ai_fusion' and len(values)<20:
-            for row in db.execute('SELECT s.* FROM datasets d JOIN dataset_sources ds ON ds.dataset_id=d.id JOIN market_stocks s ON s.market=ds.market AND s.symbol=ds.symbol WHERE d.tenant_id=? AND d.currency=? ORDER BY d.imported_at DESC LIMIT 20',(tenant,currency)):
+            if len(values)>=35:break
+        if ai_mode=='ai_fusion' and len(values)<35:
+            # Also scan full-market live quotes for liquid intraday movers across ALL directory stocks
+            for row in db.execute('SELECT s.*,q.quote FROM market_quotes q JOIN market_stocks s ON s.market=q.market AND s.symbol=q.symbol WHERE q.market=? AND q.error IS NULL AND q.quote IS NOT NULL LIMIT 600',(mkt,)):
+                if (row['market'],row['symbol']) in seen:continue
+                if mkt=='CN' and re.search(r'ST|退',(row['name'] or '').upper()):continue
+                try:
+                    qd=json.loads(row['quote'])
+                    chg=qd.get('changePct')
+                    amt=qd.get('amount') or qd.get('volume') or 0
+                    if chg is not None and 1.2<=float(chg)<=8.5 and float(amt)>0:
+                        st={k:row[k] for k in ('market','symbol','name','exchange','currency','sector','source')}
+                        st['_moverChg']=float(chg)
+                        values.append(st);seen.add((st['market'],st['symbol']))
+                except Exception:pass
+                if len(values)>=40:break
+        if ai_mode=='ai_fusion' and len(values)<35:
+            for row in db.execute('SELECT s.* FROM datasets d JOIN dataset_sources ds ON ds.dataset_id=d.id JOIN market_stocks s ON s.market=ds.market AND s.symbol=ds.symbol WHERE d.tenant_id=? AND d.currency=? ORDER BY d.imported_at DESC LIMIT 30',(tenant,currency)):
                 stock=dict(row)
                 if (stock['market'],stock['symbol']) not in seen:
                     values.append(stock);seen.add((stock['market'],stock['symbol']))
-                if len(values)>=20:break
+                if len(values)>=35:break
         return values
     def queue_scan(self,account):
         """Bounded, persistent market sweep; network work stays outside execution."""
@@ -122,14 +278,17 @@ class AutoTrader:
             attempted=set()
             for row in db.execute("SELECT symbols FROM potential_jobs WHERE tenant_id=? AND market=? AND kind='auto_scan' AND created_at>?",(tenant,market,cutoff)):
                 attempted.update(json.loads(row['symbols']))
-            stocks=db.execute('SELECT s.symbol FROM market_stocks s LEFT JOIN potential_results r ON r.tenant_id=? AND r.market=s.market AND r.symbol=s.symbol WHERE s.market=? AND (r.analyzed_at IS NULL OR r.analyzed_at<?) ORDER BY COALESCE(r.analyzed_at,\'\'),s.symbol',(tenant,market,cutoff))
-            symbols=[]
-            for row in stocks:
-                if row['symbol'] not in attempted:symbols.append(row['symbol'])
-                if len(symbols)>=25:break
+            core=set(CORE_PRIORITY.get(market,()))
+            rows=db.execute('SELECT s.symbol FROM market_stocks s LEFT JOIN potential_results r ON r.tenant_id=? AND r.market=s.market AND r.symbol=s.symbol WHERE s.market=? AND (r.analyzed_at IS NULL OR r.analyzed_at<?)',(tenant,market,cutoff)).fetchall()
+            ordered=sorted(
+                (r['symbol'] for r in rows if r['symbol'] not in attempted),
+                key=lambda sym:(0 if sym in core else (2 if market=='CN' and sym.startswith('bj') else 1), sym)
+            )
+            symbols=ordered[:25]
             if not symbols:return
             stamp=iso_now()
             db.execute('INSERT INTO potential_jobs(id,tenant_id,market,kind,status,symbols,total,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',('autoscan_'+uuid.uuid4().hex,tenant,market,'auto_scan','queued',json.dumps(symbols),len(symbols),stamp,stamp))
+        if getattr(self.server,'potential',None):self.server.potential.wakeup.set()
     def watches(self):
         values={}
         with self.store.db()as db:
@@ -144,6 +303,51 @@ class AutoTrader:
         positions=db.execute('SELECT * FROM paper_positions WHERE account_id=? AND quantity>0',(account['id'],)).fetchall()
         if len(positions)<config['maxPositions']:return None
         held={p['symbol'] for p in positions};market=MARKET[account['currency']]
+        ai_mode=config.get('aiMode','potential')
+        if ai_mode in ('ai_fusion','hybrid'):
+            rt_cost=_round_trip_cost(market,config)
+            weak_ai=[]
+            for position in positions:
+                symbol=position['symbol'];parts=symbol.split(':',1)
+                if len(parts)!=2 or symbol not in marks:continue
+                if trading.locked_quantity(db,account['id'],symbol,market,day)>0:continue
+                pred=self.ai_signal(db,account['tenant_id'],parts[0],parts[1],quote=marks[symbol],trade_date=day)
+                if not pred:continue
+                if pred.get('score',50)<config.get('aiBuyScore',55)+4:
+                    weak_ai.append((float(pred.get('fusedReturn',0.0)),float(pred.get('score',50.0)),position))
+            if not weak_ai:return None
+            weak_ret,weak_score,position=min(weak_ai,key=lambda item:item[0])
+            cash=db.execute('SELECT cash FROM paper_accounts WHERE id=?',(account['id'],)).fetchone()[0]
+            best_pick=None
+            for stock in candidates:
+                symbol=market+':'+stock['symbol']
+                if symbol in held:continue
+                quote=self.server.live.fresh_quote(db,market,stock['symbol'])
+                if not quote or not quote.get('fresh'):continue
+                if ai_mode=='hybrid':
+                    rep=db.execute('SELECT result FROM potential_results WHERE tenant_id=? AND market=? AND symbol=?',(account['tenant_id'],market,stock['symbol'])).fetchone()
+                    if not rep or directional_outlook(json.loads(rep['result']),quote)['direction']!='up':continue
+                if not db.execute('SELECT 1 FROM datasets WHERE tenant_id=? AND symbol=? AND currency=?',(account['tenant_id'],symbol,account['currency'])).fetchone():continue
+                rule=trading.instrument_profile(db,market,stock['symbol'],stock['name'])
+                if rule['blockedReason']:continue
+                pred=self.ai_signal(db,account['tenant_id'],market,stock['symbol'],quote=quote,trade_date=day)
+                if not pred or pred.get('direction')!='up' or pred.get('score',0)<config.get('aiBuyScore',55)+4:continue
+                cand_ret=float(pred.get('fusedReturn',0.0))
+                net_adv=cand_ret-weak_ret-rt_cost
+                if net_adv<0.015:continue
+                try:estimated_price=trading.fill_price(rule,'buy',quote['price'],config['slippageBps'],quote.get('previousClose'))
+                except ValueError:continue
+                minimum_value=rule['buyMinimum']*estimated_price
+                minimum_cost=minimum_value+trading.fees(rule,'buy',minimum_value,config['feeBps'],day,rule['buyMinimum'])['total']
+                # On T+0 same-day cash settlement (CN), sale proceeds release immediately; on T+1/T+2 require existing settled cash
+                avail_after=(cash+(position['quantity']*marks[position['symbol']]['price']*0.99 if rule['saleCashSettlementDays']==0 else 0.0))-equity*config['reservePct']/100
+                if min(equity*config['maxPositionPct']/100,avail_after)<minimum_cost:continue
+                if best_pick is None or net_adv>best_pick[0]:
+                    best_pick=(net_adv,symbol,pred.get('score',0),cand_ret)
+            if best_pick:
+                net_adv,target_sym,target_score,cand_ret=best_pick
+                return(position['symbol'],'sell',position['quantity'],'AI 卖弱换强：现有评分 %.1f（预测 %+.2f%%），腾仓换入更强标的 %s（评分 %.1f，预测 %+.2f%%，扣费后净超额 %+.2f%%）'%(weak_score,weak_ret*100,target_sym,target_score,cand_ret*100,net_adv*100))
+            return None
         weak=[]
         for position in positions:
             symbol=position['symbol'];parts=symbol.split(':',1)
@@ -176,19 +380,20 @@ class AutoTrader:
         return None
     def prepare(self,account,candidates):
         market=MARKET.get(account['currency'])
-        if not market or not trading.session(market)['canFill']:return
+        if not market:return
+        added=False
         for stock in candidates:
             with self.store.db()as db:
                 existing=db.execute('SELECT 1 FROM datasets WHERE tenant_id=? AND symbol=?',(account['tenant_id'],stock['market']+':'+stock['symbol'])).fetchone()
-                q=self.server.live.fresh_quote(db,stock['market'],stock['symbol'])
-            if existing or not q or not q.get('fresh'):continue
+            if existing:continue
             try:
-                try:history=self.server.live.provider.yahoo(stock)
-                except Exception:
-                    if stock['market']!='CN':continue
-                    history=self.server.live.provider.sina_history(stock)
+                history=self.server.live.trading_history(stock)
                 with self.store.db()as db:self.server.live.save_dataset(db,account['tenant_id'],stock,history)
+                added=True
             except Exception:continue
+        if added:
+            if getattr(self.server,'live',None):self.server.live.quote_wakeup.set()
+            self.quote_committed(market)
     def cycle(self,identity,force=False):
         started=time.perf_counter_ns()
         try:
@@ -209,8 +414,42 @@ class AutoTrader:
             if not control or not control['enabled']:return
             config=json.loads(control['config'])
             if not force and time.time()-control['last_run']<config['intervalSeconds']:return
+            pre_market=MARKET[account['currency']]
+            pre_mode=config.get('aiMode','potential')
+            pre_sess=trading.session(pre_market)
+            pre_warm=[]
+            missing_ds=[]
+            live_ready=bool(getattr(self.server,'ai',None) and getattr(self.server.ai,'auto_start',False))
+            if pre_sess['canFill']:
+                held_syms=[r['symbol'].split(':',1) for r in db.execute('SELECT symbol FROM paper_positions WHERE account_id=? AND quantity>0',(identity,)) if ':' in r['symbol']]
+                cands_pre=self.candidates(db,account['tenant_id'],account['currency'],config['buyScore'],ai_mode=pre_mode)
+                cand_map={(s['market'],s['symbol']):s for s in cands_pre}
+                for mkt,sym in held_syms+list(cand_map.keys()):
+                    ds_row=db.execute('SELECT bars FROM datasets WHERE tenant_id=? AND symbol=? ORDER BY imported_at DESC LIMIT 1',(account['tenant_id'],mkt+':'+sym)).fetchone()
+                    q_live=self.server.live.fresh_quote(db,mkt,sym)
+                    if ds_row and pre_mode in ('ai_fusion','hybrid'):
+                        pre_warm.append((mkt,sym,ds_row['bars'],q_live,pre_sess.get('tradeDate')))
+                    elif not ds_row and live_ready and (mkt,sym) in cand_map and len(missing_ds)<10:
+                        missing_ds.append((cand_map[(mkt,sym)],q_live,pre_sess.get('tradeDate')))
+        if missing_ds:
+            for st_obj,q_live,t_day in missing_ds:
+                try:
+                    hist=self.server.live.trading_history(st_obj,tencent_code=(q_live or {}).get('tencentCode'))
+                    with self.store.db()as db:self.server.live.save_dataset(db,account['tenant_id'],st_obj,hist)
+                    if pre_mode in ('ai_fusion','hybrid') and hist.get('ohlcv'):
+                        pre_warm.append((st_obj['market'],st_obj['symbol'],json.dumps(hist['ohlcv']),q_live,t_day))
+                except Exception:pass
+        regime_info=self.market_regime(pre_market)
+        if pre_warm and getattr(self.server,'ai',None):
+            for mkt,sym,raw_bars,q_live,t_day in pre_warm:
+                try:
+                    bars=json.loads(raw_bars)
+                    if len(bars)>=20:
+                        if q_live and t_day:bars=_intraday_bars(mkt,bars,q_live,t_day)
+                        self.server.ai.predict(mkt,sym,bars,horizon=5,use_kronos=True,cache_ttl=120)
+                except Exception:pass
         with self.store.db()as db:
-            db.execute('PRAGMA busy_timeout=50')
+            db.execute('PRAGMA busy_timeout=250')
             db.execute('BEGIN IMMEDIATE');control=db.execute('SELECT * FROM paper_autopilot WHERE account_id=?',(identity,)).fetchone()
             if not control['enabled']:return
             config=json.loads(control['config']);stamp=time.time()
@@ -233,21 +472,32 @@ class AutoTrader:
                 db.execute("UPDATE paper_autopilot SET enabled=0,status='risk_paused' WHERE account_id=?",(identity,));self.event(db,identity,'risk','账户亏损达到风险阈值，自动停止；持仓未强制清仓',{'equity':equity,'highWater':high,'dayEquity':baseline});return True
             count=sum(trading.local_time(market,datetime.fromisoformat(r['created_at'])).date().isoformat()==day for r in db.execute("SELECT created_at FROM paper_auto_events WHERE account_id=? AND kind='filled'",(identity,)))
             decisions=[]
+            ai_mode=config.get('aiMode','potential')
             for p in positions:
                 if p['symbol'] not in marks:continue
                 q=marks[p['symbol']];average=p['cost']/p['quantity'];peakrow=db.execute('SELECT peak FROM paper_auto_peaks WHERE account_id=? AND symbol=?',(identity,p['symbol'])).fetchone();peak=max(q['price'],peakrow['peak']if peakrow else average)
                 db.execute('INSERT INTO paper_auto_peaks VALUES(?,?,?) ON CONFLICT(account_id,symbol) DO UPDATE SET peak=excluded.peak',(identity,p['symbol'],peak))
-                gain=q['price']/average-1;reason=None
-                if gain<=-config['stopLossPct']/100:reason='触发单股止损'
+                gain=q['price']/average-1;peak_gain=peak/average-1;reason=None
+                eff_stop=config['stopLossPct']/100;eff_trail=config['trailingPct']/100;atr_val=None
+                if ai_mode in ('ai_fusion','hybrid','topk_rotation'):
+                    ds_bars=db.execute('SELECT bars FROM datasets WHERE tenant_id=? AND symbol=? ORDER BY imported_at DESC LIMIT 1',(account['tenant_id'],p['symbol'])).fetchone()
+                    if ds_bars:
+                        try:atr_val=_atr_pct(json.loads(ds_bars['bars']))
+                        except Exception:atr_val=None
+                    if atr_val is not None:
+                        eff_stop=min(eff_stop*1.4,max(eff_stop*0.65,2.2*atr_val))
+                        eff_trail=min(eff_trail*1.35,max(eff_trail*0.65,2.5*atr_val))
+                if gain<=-eff_stop:reason='触发自适应单股止损（阈值 -%.1f%%）'%(eff_stop*100) if atr_val else '触发单股止损'
                 elif gain>=config['takeProfitPct']/100:reason='触发单股止盈'
-                elif q['price']/peak-1<=-config['trailingPct']/100:reason='触发移动止盈 / 止损'
+                elif q['price']/peak-1<=-eff_trail:reason='触发 ATR 吊灯移动止盈 / 止损（回撤 -%.1f%%）'%(eff_trail*100) if atr_val else '触发移动止盈 / 止损'
+                elif ai_mode in ('ai_fusion','hybrid','topk_rotation') and peak_gain>=max(0.038,1.6*(atr_val or 0.024)) and gain<=0.003:
+                    reason='触发浮盈保本锁利（曾涨 %+.1f%%，回落至成本保护线离场）'%(peak_gain*100)
                 parts=p['symbol'].split(':',1);report=db.execute('SELECT result FROM potential_results WHERE tenant_id=? AND market=? AND symbol=?',(account['tenant_id'],*parts)).fetchone()
-                ai_mode=config.get('aiMode','potential')
                 if ai_mode not in ('ai_fusion','topk_rotation') and report and directional_outlook(json.loads(report['result']),q)['direction']=='down':reason=reason or'综合与趋势转弱'
                 if not reason and ai_mode in ('ai_fusion','hybrid') and len(parts)==2:
-                    ai_pred=self.ai_signal(db,account['tenant_id'],parts[0],parts[1])
+                    ai_pred=self.ai_signal(db,account['tenant_id'],parts[0],parts[1],quote=q,trade_date=day)
                     if ai_pred and (ai_pred.get('direction')=='down' or ai_pred.get('score',50)<=config.get('aiSellScore',45)):
-                        reason='AI 模型信号转弱（评分 %.1f）'%ai_pred.get('score',0)
+                        reason='AI 动态 K 线信号转弱（评分 %.1f）'%ai_pred.get('score',0)
                 if not reason and ai_mode=='topk_rotation' and len(parts)==2:
                     snap=self.topk_rankings(parts[0])
                     if snap and snap.get('rankings'):
@@ -256,14 +506,16 @@ class AutoTrader:
                         buffer_cut=config['maxPositions']+4
                         if rk is not None and rk>buffer_cut:
                             reason='横截面 Top-K 轮动卖出（当前第 %d 名，跌出前 %d 缓冲带）'%(rk,buffer_cut)
+                        elif rk is None and report and directional_outlook(json.loads(report['result']),q)['direction']=='down':
+                            reason='非核心池旧持仓趋势转弱，腾出仓位轮动至 Top-K 标的'
                 if reason:
                     qty=max(0,p['quantity']-trading.locked_quantity(db,identity,p['symbol'],market,day))
                     if qty:decisions.append((p['symbol'],'sell',qty,reason))
                     else:self.event(db,identity,'skip','卖出信号已触发，但持仓处于次日可卖锁定',{'symbol':p['symbol'],'reason':reason})
+            filled_this_cycle=0;skip_stats={'quotePending':0,'outlookWeak':0,'aiFiltered':0,'ruleBlocked':0,'budgetOrLot':0}
             for symbol,side,quantity,reason in decisions:
                 if count>=config['maxDailyTrades']:break
-                if self.fill(db,account,symbol,side,quantity,reason,config,stamp):count+=1
-            ai_mode=config.get('aiMode','potential')
+                if self.fill(db,account,symbol,side,quantity,reason,config,stamp):count+=1;filled_this_cycle+=1
             candidates=self.candidates(db,account['tenant_id'],account['currency'],config['buyScore'],ai_mode=ai_mode)
             if stale:
                 self.event(db,identity,'wait','部分持仓报价过期：继续选股与有效持仓卖出，暂停新增买入及账户回撤更新',{'symbols':stale,'candidates':len(candidates),'equity':None})
@@ -272,32 +524,46 @@ class AutoTrader:
             if not decisions and count+2<=config['maxDailyTrades']:
                 replacement=self.rotation(db,account,candidates,marks,equity,config,day)
                 if replacement and self.fill(db,account,*replacement,config,stamp):
-                    count+=1;decisions.append(replacement)
-            for stock in candidates:
+                    count+=1;filled_this_cycle+=1;decisions.append(replacement)
+            rt_cost=_round_trip_cost(market,config)
+            eff_reserve_pct=max(config['reservePct'],(1.0-regime_info.get('exposureCap',1.0))*100.0)
+            eff_ai_buy=config.get('aiBuyScore',55)+regime_info.get('scoreBonus',0.0)
+            # Rank AI candidates by live intraday net expected return (after round-trip friction) so strongest alpha gets capital first
+            ordered_candidates=[]
+            for idx_c,stock in enumerate(candidates):
+                q_c=self.server.live.fresh_quote(db,stock['market'],stock['symbol'])
+                ai_c=self.ai_signal(db,account['tenant_id'],stock['market'],stock['symbol'],quote=q_c,trade_date=day) if (ai_mode in ('ai_fusion','hybrid') and q_c and q_c.get('fresh')) else None
+                net_edge=(float(ai_c.get('fusedReturn',0.0))-rt_cost) if ai_c else 0.0
+                ordered_candidates.append((net_edge,-idx_c,stock,q_c,ai_c))
+            if ai_mode in ('ai_fusion','hybrid'):
+                ordered_candidates.sort(key=lambda item:(item[0],item[1]),reverse=True)
+            for net_edge,_,stock,q,ai_pred in ordered_candidates:
                 if count>=config['maxDailyTrades']:break
                 symbol=stock['market']+':'+stock['symbol'];held=db.execute('SELECT quantity FROM paper_positions WHERE account_id=? AND symbol=?',(identity,symbol)).fetchone()
                 if held and held['quantity']>0 or any(x[0]==symbol for x in decisions):continue
                 if db.execute('SELECT count(*) FROM paper_positions WHERE account_id=? AND quantity>0',(identity,)).fetchone()[0]>=config['maxPositions']:break
-                q=self.server.live.fresh_quote(db,stock['market'],stock['symbol']);report=db.execute('SELECT result FROM potential_results WHERE tenant_id=? AND market=? AND symbol=?',(account['tenant_id'],stock['market'],stock['symbol'])).fetchone()
-                if not q or not q.get('fresh'):continue
+                report=db.execute('SELECT result FROM potential_results WHERE tenant_id=? AND market=? AND symbol=?',(account['tenant_id'],stock['market'],stock['symbol'])).fetchone()
+                if not q or not q.get('fresh'):skip_stats['quotePending']+=1;continue
                 buy_reason='综合评分与趋势同时偏强，按当前权益分配仓位'
+                size_scale=1.0
                 if ai_mode in ('potential','hybrid'):
-                    if not report or directional_outlook(json.loads(report['result']),q)['direction']!='up':continue
+                    if not report or directional_outlook(json.loads(report['result']),q)['direction']!='up':skip_stats['outlookWeak']+=1;continue
                 if ai_mode in ('ai_fusion','hybrid'):
-                    ai_pred=self.ai_signal(db,account['tenant_id'],stock['market'],stock['symbol'])
-                    if not ai_pred or ai_pred.get('direction')!='up' or ai_pred.get('score',0)<config.get('aiBuyScore',55):continue
-                    buy_reason=('双确认买入（八维 + AI %.1f 分）'if ai_mode=='hybrid' else 'AI 融合模型买入信号（%.1f 分，预测 %+.2f%%）')%(ai_pred.get('score',0),*([] if ai_mode=='hybrid' else [ai_pred.get('fusedReturn',0)*100]))
-                cash=db.execute('SELECT cash FROM paper_accounts WHERE id=?',(identity,)).fetchone()[0];budget=min(equity*config['maxPositionPct']/100,cash-equity*config['reservePct']/100)
+                    if not ai_pred or ai_pred.get('direction')!='up' or ai_pred.get('score',0)<eff_ai_buy:skip_stats['aiFiltered']+=1;continue
+                    size_scale=_conviction_scale(float(ai_pred.get('score',55.0)))
+                    buy_reason=('双确认买入（八维 + AI %.1f 分，仓位系数 %.0f%%）'%(ai_pred.get('score',0),size_scale*100)) if ai_mode=='hybrid' else ('AI 实时融合买入（%.1f 分，扣费净预期 %+.2f%%，仓位系数 %.0f%%）'%(ai_pred.get('score',0),net_edge*100,size_scale*100))
+                cash=db.execute('SELECT cash FROM paper_accounts WHERE id=?',(identity,)).fetchone()[0]
+                budget=min(equity*(config['maxPositionPct']*size_scale)/100,cash-equity*eff_reserve_pct/100)
                 if ai_mode=='topk_rotation':
                     rk=stock.get('_rank');tw=stock.get('_targetWeight',0.0)
                     if rk is None or rk>config['maxPositions']:continue
-                    investable=equity*(1-config['reservePct']/100)
+                    investable=equity*(1-eff_reserve_pct/100)
                     if tw>0:budget=min(budget,investable*tw)
                     buy_reason='横截面 Top-K 轮动买入（第 %d 名，集成评分 %.1f，目标权重 %.1f%%）'%(rk,stock.get('_ensembleScore',0),tw*100)
                 rule=trading.instrument_profile(db,stock['market'],stock['symbol'],stock['name'])
-                if rule['blockedReason']:continue
+                if rule['blockedReason']:skip_stats['ruleBlocked']+=1;continue
                 try:estimated_price=trading.fill_price(rule,'buy',q['price'],config['slippageBps'],q.get('previousClose'))
-                except ValueError:continue
+                except ValueError:skip_stats['ruleBlocked']+=1;continue
                 step=rule['quantityStep'];minimum=rule['buyMinimum'];lo=0;hi=max(0,(rule['maxQuantity']-minimum)//step+1)
                 while lo<hi:
                     mid=(lo+hi+1)//2;candidate=minimum+(mid-1)*step;value=candidate*estimated_price
@@ -305,8 +571,14 @@ class AutoTrader:
                     if cost<=budget:lo=mid
                     else:hi=mid-1
                 quantity=minimum+(lo-1)*step if lo else 0
-                if quantity and self.fill(db,account,symbol,'buy',quantity,buy_reason,config,stamp):count+=1
-            db.execute("UPDATE paper_autopilot SET status='running' WHERE account_id=?",(identity,));self.event(db,identity,'cycle','已完成本轮风控与选股检查',{'equity':equity,'cash':db.execute('SELECT cash FROM paper_accounts WHERE id=?',(identity,)).fetchone()[0],'candidates':len(candidates),'dailyTrades':count})
+                if not quantity:skip_stats['budgetOrLot']+=1;continue
+                if self.fill(db,account,symbol,'buy',quantity,buy_reason,config,stamp):count+=1;filled_this_cycle+=1
+            held_count=db.execute('SELECT count(*) FROM paper_positions WHERE account_id=? AND quantity>0',(identity,)).fetchone()[0]
+            if filled_this_cycle:summary='本轮已完成 %d 笔自动成交（当前持仓 %d/%d · 大盘 %s）'%(filled_this_cycle,held_count,config['maxPositions'],regime_info['regime'])
+            elif held_count>=config['maxPositions']:summary='持仓已达上限（%d/%d），持续监控 ATR 保本止损与 AI 换仓条件'%(held_count,config['maxPositions'])
+            elif not candidates:summary='当前暂无达到评分与趋势门槛的候选标的，后台持续扫描中'
+            else:summary='已完成本轮风控与选股检查（候选 %d 只，持仓 %d/%d · 大盘 %s）'%(len(candidates),held_count,config['maxPositions'],regime_info['regime'])
+            db.execute("UPDATE paper_autopilot SET status='running' WHERE account_id=?",(identity,));self.event(db,identity,'cycle',summary,{'equity':equity,'cash':db.execute('SELECT cash FROM paper_accounts WHERE id=?',(identity,)).fetchone()[0],'candidates':len(candidates),'dailyTrades':count,'regime':regime_info['regime'],'skipStats':skip_stats})
         return True
     def fill(self,db,account,symbol,side,quantity,reason,config,stamp):
         dataset=db.execute('SELECT id FROM datasets WHERE tenant_id=? AND symbol=? AND currency=? ORDER BY imported_at DESC LIMIT 1',(account['tenant_id'],symbol,account['currency'])).fetchone()
@@ -324,6 +596,7 @@ class AutoTrader:
             db.execute('ROLLBACK TO auto_order');db.execute('RELEASE auto_order');self.event(db,account['id'],'skip','订单未通过交易校验',{'symbol':symbol,'reason':getattr(exc,'message',str(exc))});return False
     def start(self,stop):
         def work():
+            last_forced={}
             while not stop.is_set():
                 self.wakeup.wait(1);self.wakeup.clear()
                 with self.dirty_lock:dirty=self.dirty_markets.copy();self.dirty_markets.clear()
@@ -334,10 +607,14 @@ class AutoTrader:
                         identity=account['account_id']
                         try:
                             triggered=dirty.get(MARKET.get(account['currency']))
-                            if self.cycle(identity,force=triggered is not None) and triggered is not None:
+                            now_m=time.monotonic()
+                            do_force=triggered is not None and (now_m-last_forced.get(identity,-10)>=2.0)
+                            if do_force:last_forced[identity]=now_m
+                            if self.cycle(identity,force=do_force) and do_force:
                                 with self.store.db()as db:tenant=db.execute('SELECT tenant_id FROM paper_accounts WHERE id=?',(identity,)).fetchone()[0]
                                 self.server.timings.record(tenant,'quote_to_decision',200,(time.perf_counter_ns()-triggered)/1000000)
                         except Exception as exc:
+                            if 'locked' in str(exc).lower():continue
                             if triggered is not None:
                                 with self.store.db()as db:tenant=db.execute('SELECT tenant_id FROM paper_accounts WHERE id=?',(identity,)).fetchone()[0]
                                 self.server.timings.record(tenant,'quote_to_decision',500,(time.perf_counter_ns()-triggered)/1000000)
@@ -345,14 +622,16 @@ class AutoTrader:
                 except Exception:pass
         def prepare_work():
             while not stop.is_set():
+                self.prepare_wakeup.clear()
                 try:
                     with self.store.db()as db:accounts=[dict(r)for r in db.execute('SELECT a.*,p.config FROM paper_accounts a JOIN paper_autopilot p ON p.account_id=a.id WHERE p.enabled=1')]
                     for account in accounts:
                         if stop.is_set():break
                         self.queue_scan(account)
-                        with self.store.db()as db:candidates=self.candidates(db,account['tenant_id'],account['currency'],json.loads(account['config'])['buyScore'])
+                        cfg=json.loads(account['config'])
+                        with self.store.db()as db:candidates=self.candidates(db,account['tenant_id'],account['currency'],cfg['buyScore'],ai_mode=cfg.get('aiMode','potential'))
                         self.prepare(account,candidates)
                 except Exception:pass
-                stop.wait(5)
+                self.prepare_wakeup.wait(4)
         threading.Thread(target=work,daemon=True).start()
         threading.Thread(target=prepare_work,daemon=True).start()
