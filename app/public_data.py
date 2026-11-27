@@ -221,7 +221,7 @@ class PublicData:
         return {'bars':bars,'ohlcv':ohlcv,'source':'新浪财经日线（未复权，企业行动可能影响趋势）','sourceUrl':'https://finance.sina.com.cn/realstock/company/'+stock['symbol']+'/nc.shtml'}
 
     def tencent_history(self,symbol):
-        url='https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?'+urllib.parse.urlencode({'param':symbol+',day,,,260,qfq'})
+        url='https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?'+urllib.parse.urlencode({'param':symbol+',day,,,260,qfq'})
         value=self.request(url);data=(value.get('data')or{}).get(symbol)or{};adjusted=bool(data.get('qfqday'));bars=[];ohlcv=[]
         for row in data.get('qfqday')or data.get('day')or[]:
             if len(row)<6:continue

@@ -121,13 +121,16 @@ def sync_full_market_klines(market, bars_count=140, max_workers=24, refresh=Fals
         for _ in range(2):
             try:
                 if conn is None:
-                    conn = http.client.HTTPSConnection('web.ifzq.gtimg.cn', timeout=8)
+                    conn = http.client.HTTPSConnection('proxy.finance.qq.com', timeout=8)
                     tls.gt_conn = conn
-                path = f'/appstock/app/fqkline/get?param={urllib.parse.quote(tc_code, safe=".,")},day,,,{bars_count},qfq'
-                conn.request('GET', path, headers={'Connection': 'keep-alive', 'User-Agent': 'Mozilla/5.0'})
+                path = f'/ifzqgtimg/appstock/app/newfqkline/get?param={urllib.parse.quote(tc_code, safe=".,")},day,,,{bars_count},qfq'
+                conn.request('GET', path, headers={'Connection': 'keep-alive', 'User-Agent': 'Mozilla/5.0', 'Referer': 'https://gu.qq.com/'})
                 resp = conn.getresponse()
                 raw = resp.read()
                 if resp.status != 200:
+                    conn.close()
+                    conn = None
+                    tls.gt_conn = None
                     continue
                 d = (json.loads(raw).get('data') or {}).get(tc_code) or {}
                 rows = d.get('qfqday') or d.get('day') or []
@@ -237,9 +240,10 @@ def sync_full_market_klines(market, bars_count=140, max_workers=24, refresh=Fals
         'symbolCount': len(stocks),
         'stocks': stocks,
     }
-    tmp_path = cache_path.with_suffix('.pkl.tmp')
-    tmp_path.write_bytes(pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL))
-    tmp_path.replace(cache_path)
+    if len(stocks) >= 20:
+        tmp_path = cache_path.with_suffix('.pkl.tmp')
+        tmp_path.write_bytes(pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL))
+        tmp_path.replace(cache_path)
     return payload
 
 
@@ -285,21 +289,22 @@ def build_full_market_dataset(market, horizon=5, stride=2, max_train_rows_per_st
 
         fwd_main = (close_s.shift(-horizon) / close_s - 1.0).clip(-0.35, 0.35)
         fwd_short = (close_s.shift(-short_h) / close_s - 1.0).clip(-0.25, 0.25)
-        valid_f = feats.iloc[60:].copy()
-        valid_f['__label_raw__'] = fwd_main.iloc[60:]
-        valid_f['__label_short__'] = fwd_short.iloc[60:]
-        valid_f['__date__'] = df.index[60:]
-        valid_f = valid_f.dropna(subset=['__label_raw__', '__label_short__'])
-        if len(valid_f) < 10:
+        tail_f = feats.iloc[60:]
+        meta_df = pd.DataFrame({
+            '__label_raw__': fwd_main.iloc[60:].astype(np.float32),
+            '__label_short__': fwd_short.iloc[60:].astype(np.float32),
+            '__date__': df.index[60:],
+        }, index=tail_f.index)
+        valid_mask = meta_df['__label_raw__'].notna() & meta_df['__label_short__'].notna()
+        if int(valid_mask.sum()) < 10:
             return (sym, None, latest_info)
-        if stride > 1 and len(valid_f) > max_train_rows_per_stock:
-            valid_f = valid_f.iloc[::stride].iloc[-max_train_rows_per_stock:]
-        cols_keep = list(FEATURE_NAMES) + ['__label_raw__', '__label_short__', '__date__']
-        sub = valid_f[cols_keep].copy()
-        for c in FEATURE_NAMES:
-            sub[c] = sub[c].astype(np.float32)
-        sub['__label_raw__'] = sub['__label_raw__'].astype(np.float32)
-        sub['__label_short__'] = sub['__label_short__'].astype(np.float32)
+        idx_keep = meta_df.index[valid_mask]
+        if stride > 1 and len(idx_keep) > max_train_rows_per_stock:
+            idx_keep = idx_keep[::stride][-max_train_rows_per_stock:]
+        sub = pd.concat([
+            tail_f.loc[idx_keep, FEATURE_NAMES].astype(np.float32),
+            meta_df.loc[idx_keep],
+        ], axis=1)
         sub['__symbol__'] = sym
         return (sym, sub, latest_info)
 

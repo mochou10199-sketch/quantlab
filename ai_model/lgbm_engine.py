@@ -221,7 +221,8 @@ class LGBMAlphaEngine:
         try:
             from full_market import build_full_market_dataset
             full_data = build_full_market_dataset(market, horizon=horizon, progress_cb=_report)
-        except Exception:
+        except Exception as exc:
+            print(f'[WARN] full_market dataset build failed for {market}, falling back to core universe: {exc}', flush=True)
             full_data = None
 
         if full_data is not None:
@@ -300,14 +301,24 @@ class LGBMAlphaEngine:
 
         _report(f'训练 {market} 全市场 LightGBM ({len(used_tickers)} 只股票)...')
         all_df = all_df.sort_values('__date__').reset_index(drop=True)
+        # Drop sparse/zombie dates with too few active cross-sectional stocks so demeaning & chronological split stay clean
+        min_cs = max(5, min(50, int(len(used_tickers) * 0.05)))
+        date_counts = all_df.groupby('__date__')['__label_raw__'].transform('count')
+        if int((date_counts >= min_cs).sum()) >= 500:
+            all_df = all_df[date_counts >= min_cs].reset_index(drop=True)
+
         # Cross-sectional demeaned multi-horizon excess return target (2d + 5d blend, strictly same-date demean)
         cs_main = all_df['__label_raw__'] - all_df.groupby('__date__')['__label_raw__'].transform('mean')
         cs_short = all_df['__label_short__'] - all_df.groupby('__date__')['__label_short__'].transform('mean')
         all_df['__target__'] = (0.70 * cs_main + 0.30 * cs_short).astype(np.float32)
 
-        unique_dates = np.sort(all_df['__date__'].unique())
-        split_idx = int(len(unique_dates) * 0.8)
-        embargo_idx = max(1, split_idx - max_h)
+        # Sample-weighted chronological 80/20 split with strict `max_h` trading-day embargo
+        per_date_n = all_df.groupby('__date__').size().sort_index()
+        unique_dates = per_date_n.index.to_numpy()
+        cum_share = per_date_n.cumsum().to_numpy() / float(len(all_df))
+        split_idx = int(np.searchsorted(cum_share, 0.80))
+        split_idx = max(max_h + 2, min(split_idx, len(unique_dates) - 3))
+        embargo_idx = max(0, split_idx - max_h)
         train_cutoff = unique_dates[embargo_idx]
         val_start = unique_dates[split_idx]
 

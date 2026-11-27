@@ -131,8 +131,9 @@ async function aiModelPage() {
             <div class="stats">
               ${stat('Kronos-small', k.loaded ? '已加载' : (k.weightsCached ? '权重已缓存（按需加载）' : '未下载'), `设备 ${k.device || '待加载'} · 24.7M 参数`)}
               ${stat('Alpha158 因子', lgbm.featureCount || 158, 'Qlib 量价因子体系')}
-              ${stat('训练任务', tr.running ? '训练中' : '空闲', escape(tr.stage || '等待指令'))}
+              ${stat('训练任务', tr.running ? `训练中 (${tr.total ? Math.round((tr.progress / tr.total) * 100) + '%' : '进行中'})` : '空闲', escape(tr.stage || '等待指令'))}
             </div>
+            ${tr.running && tr.total > 0 ? `<div style="margin-top:10px;background:var(--line);border-radius:6px;height:8px;overflow:hidden;"><div style="width:${Math.min(100, Math.round((tr.progress / tr.total) * 100))}%;height:100%;background:var(--primary);transition:width .3s;"></div></div><p class="mini-label" style="margin-top:4px;">进度 ${tr.progress} / ${tr.total} · ${escape(tr.stage || '')}</p>` : ''}
           ` : `<div class="error">无法连接本地 AI 服务（${escape(s.endpoint || '')}）：${escape(s.error || '请确认 .venv-ai 已就绪')}</div>`}
         </section>
         <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));">

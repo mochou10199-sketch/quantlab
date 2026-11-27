@@ -119,15 +119,18 @@ class AIClient:
                 'lgbm': {'markets': {'CN': {'trained': False}, 'HK': {'trained': False}, 'US': {'trained': False}}, 'training': {'running': False}},
             }
 
-    def predict(self, market, symbol, bars, horizon=5, use_kronos=True, lgbm_weight=0.6, buy_threshold=0.008, sell_threshold=-0.008, cache_ttl=120):
+    def predict(self, market, symbol, bars, horizon=5, use_kronos=True, lgbm_weight=0.6, buy_threshold=0.008, sell_threshold=-0.008, cache_ttl=120, move_tolerance=0.004):
         if not bars:
             raise AIUnavailable('缺少历史日线，无法执行 AI 推理')
         last = bars[-1]
-        key = (market.upper(), symbol, last.get('date'), round(float(last.get('close', 0)), 4), bool(use_kronos), int(horizon), round(float(lgbm_weight), 2))
+        cur_close = float(last.get('close') or 0.0)
+        key = (market.upper(), symbol, last.get('date'), len(bars), bool(use_kronos), int(horizon), round(float(lgbm_weight), 2))
         now_t = time.monotonic()
         cached = self._cache.get(key)
         if cached and now_t - cached[0] < cache_ttl:
-            return cached[1]
+            prev_close = cached[1]
+            if prev_close > 0 and abs(cur_close - prev_close) / prev_close < move_tolerance:
+                return cached[2]
         self.ensure_running(wait_seconds=6.0)
         _, data = self._request('POST', '/predict', {
             'market': market,
@@ -139,8 +142,8 @@ class AIClient:
             'buyThreshold': buy_threshold,
             'sellThreshold': sell_threshold,
         }, timeout=60.0)
-        self._cache[key] = (now_t, data)
-        if len(self._cache) > 256:
+        self._cache[key] = (now_t, cur_close, data)
+        if len(self._cache) > 512:
             oldest = min(self._cache.items(), key=lambda item: item[1][0])[0]
             self._cache.pop(oldest, None)
         return data

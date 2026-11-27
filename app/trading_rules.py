@@ -27,17 +27,27 @@ def dates_between(start, end):
  d=date.fromisoformat(start);last=date.fromisoformat(end);out=set()
  while d<=last:out.add(d.isoformat());d+=timedelta(days=1)
  return out
+SUPPORTED_YEARS = {2026, 2027}
 HOLIDAYS = {
- 'CN': set().union(*(dates_between(a,b) for a,b in [('2026-01-01','2026-01-03'),('2026-02-15','2026-02-23'),('2026-04-04','2026-04-06'),('2026-05-01','2026-05-05'),('2026-06-19','2026-06-21'),('2026-09-25','2026-09-27'),('2026-10-01','2026-10-07')])),
- 'HK': set('2026-01-01 2026-02-17 2026-02-18 2026-02-19 2026-04-03 2026-04-06 2026-04-07 2026-05-01 2026-05-25 2026-06-19 2026-07-01 2026-10-01 2026-10-19 2026-12-25'.split()),
- 'US': set('2026-01-01 2026-01-19 2026-02-16 2026-04-03 2026-05-25 2026-06-19 2026-07-03 2026-09-07 2026-11-26 2026-12-25'.split())}
-HALF_DAYS = {'CN':set(),'HK':set('2026-02-16 2026-12-24 2026-12-31'.split()),'US':set('2026-11-27 2026-12-24'.split())}
-US_BANK_HOLIDAYS=set('2026-10-12 2026-11-11'.split())
+ 'CN': set().union(*(dates_between(a,b) for a,b in [
+  ('2026-01-01','2026-01-03'),('2026-02-15','2026-02-23'),('2026-04-04','2026-04-06'),('2026-05-01','2026-05-05'),('2026-06-19','2026-06-21'),('2026-09-25','2026-09-27'),('2026-10-01','2026-10-07'),
+  ('2027-01-01','2027-01-03'),('2027-02-05','2027-02-13'),('2027-04-03','2027-04-05'),('2027-05-01','2027-05-05'),('2027-06-09','2027-06-09'),('2027-09-15','2027-09-15'),('2027-10-01','2027-10-07')])),
+ 'HK': set((
+  '2026-01-01 2026-02-17 2026-02-18 2026-02-19 2026-04-03 2026-04-06 2026-04-07 2026-05-01 2026-05-25 2026-06-19 2026-07-01 2026-10-01 2026-10-19 2026-12-25 '
+  '2027-01-01 2027-02-08 2027-02-09 2027-03-26 2027-03-29 2027-04-05 2027-05-13 2027-06-09 2027-07-01 2027-09-16 2027-10-01 2027-10-08 2027-12-27').split()),
+ 'US': set((
+  '2026-01-01 2026-01-19 2026-02-16 2026-04-03 2026-05-25 2026-06-19 2026-07-03 2026-09-07 2026-11-26 2026-12-25 '
+  '2027-01-01 2027-01-18 2027-02-15 2027-03-26 2027-05-31 2027-06-18 2027-07-05 2027-09-06 2027-11-25 2027-12-24').split())}
+HALF_DAYS = {
+ 'CN': set(),
+ 'HK': set('2026-02-16 2026-12-24 2026-12-31 2027-02-05 2027-12-24 2027-12-31'.split()),
+ 'US': set('2026-11-27 2026-12-24 2027-11-26'.split())}
+US_BANK_HOLIDAYS=set('2026-10-12 2026-11-11 2027-10-11 2027-11-11'.split())
 ZONES={'CN':'Asia/Shanghai','HK':'Asia/Hong_Kong','US':'America/New_York'}
 def local_time(market, stamp=None):
  return (stamp or datetime.now(timezone.utc)).astimezone(ZoneInfo(ZONES[market]))
 def is_business_day(market, day, settlement=False):
- if day.year!=2026:raise ValueError('交易日历尚未核验该年份，暂不能模拟成交或交收')
+ if day.year not in SUPPORTED_YEARS:raise ValueError('交易日历尚未核验该年份，暂不能模拟成交或交收')
  return day.weekday()<5 and day.isoformat() not in HOLIDAYS[market] and not (settlement and ((market=='HK' and day.isoformat() in HALF_DAYS['HK']) or (market=='US' and day.isoformat() in US_BANK_HOLIDAYS)))
 def settlement_date(market, day, days):
  while days:
@@ -46,8 +56,8 @@ def settlement_date(market, day, days):
  return day.isoformat()
 def session(market, stamp=None):
  t=local_time(market,stamp);day=t.date();minute=t.hour*60+t.minute
- result=dict(market=market,localTime=t.isoformat(),tradeDate=day.isoformat(),timezone=ZONES[market],calendarYear=2026,calendarSource=SOURCES[market],rulesVersion=VERSION,canFill=False)
- if day.year!=2026:label='日历未核验'
+ result=dict(market=market,localTime=t.isoformat(),tradeDate=day.isoformat(),timezone=ZONES[market],calendarYear=day.year if day.year in SUPPORTED_YEARS else 2026,calendarSource=SOURCES[market],rulesVersion=VERSION,canFill=False)
+ if day.year not in SUPPORTED_YEARS:label='日历未核验'
  elif not is_business_day(market,day):label='休市'
  elif market=='CN':
   label='连续竞价' if 570<=minute<690 or 780<=minute<897 else '集合竞价' if 555<=minute<565 or 897<=minute<900 else '午间休市' if 690<=minute<780 else '非交易时段'
@@ -144,7 +154,7 @@ def fees(rule, side, value, commission_bps, day, quantity=0):
   # $0.000195/share, capped $9.79 through Sep, then zero in Q4.
   taf=0
   if side=='sell' and quantity:
-   if '2026-01-01'<=day<'2026-10-01':taf=round_tick(min(quantity*.000195,9.79))
+   if ('2026-01-01'<=day<'2026-10-01') or day>='2027-01-01':taf=round_tick(min(quantity*.000195,9.79))
    elif '2024-01-01'<=day<'2026-01-01':taf=round_tick(min(quantity*.000166,8.30))
   total=round_tick(commission+sec_fee+taf)
   return dict(commission=commission,secSection31=sec_fee,finraTaf=taf,total=total,feeScheduleStatus='官方费率已配置' if day>='2024-01-01' else '较早年份费用未核验',scope='券商佣金为假设；估算计入卖出SEC Section 31费及FINRA TAF（2026年第四季度TAF为零）。券商是否转嫁及路由费因账户而异',sources=FEE_SOURCES['US'])

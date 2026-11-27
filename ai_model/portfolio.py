@@ -329,12 +329,13 @@ def run_walk_forward_portfolio(
     ens_lat = (0.65 * rl_lat + 0.35 * rg_lat) if (use_gru and np.any(latest_g != 0)) else rl_lat
 
     latest_rows = panel.loc[latest_mask].reset_index(drop=True)
+    ens_pct = pd.Series(ens_lat).rank(pct=True).values if len(ens_lat) else np.array([])
     ranked_items = []
     for i in range(len(latest_rows)):
         row = latest_rows.iloc[i]
         ticker = str(row['__symbol__'])
         vol20 = float(row['__vol20__']) if pd.notna(row['__vol20__']) and math.isfinite(float(row['__vol20__'])) else None
-        ai_score = round(float((ens_lat[i] + 1.0) * 50.0), 2)
+        ai_score = round(float(ens_pct[i] * 100.0), 2)
         ranked_items.append({
             'ticker': ticker,
             'symbol': _yahoo_to_quantlab_symbol(market, ticker),
@@ -346,53 +347,50 @@ def run_walk_forward_portfolio(
             'fundamentalScore': None,
             'ensembleScore': ai_score,
         })
-    fund_scores = _fundamental_quality_scores(ranked_items, fundamentals_map)
-    for item in ranked_items:
-        fs = fund_scores.get(item['symbol'])
-        if fs is not None:
-            item['fundamentalScore'] = fs
-            item['ensembleScore'] = round(0.85 * item['aiScore'] + 0.15 * fs, 2)
-    ranked_items.sort(key=lambda x: x['ensembleScore'], reverse=True)
-    for idx, item in enumerate(ranked_items):
-        item['rank'] = idx + 1
 
-    top_items = ranked_items[:top_k]
-    target_weights = _compute_weights(
-        [x['symbol'] for x in top_items],
-        {x['symbol']: x['vol20'] for x in top_items},
-        weighting=weighting,
-    )
-    for item in ranked_items:
-        item['targetWeight'] = target_weights.get(item['symbol'], 0.0)
-
-    # Merge with full-market rankings if available so full-market coverage is never overwritten by a smaller panel
+    # Merge with full-market rankings if available BEFORE fundamental blending so all stocks share one calibrated scale
     rk_path = _rankings_path(market)
-    merged_rankings = ranked_items
+    merged_rankings = list(ranked_items)
     if rk_path.exists():
         try:
             prev_rk = json.loads(rk_path.read_text(encoding='utf-8')).get('rankings') or []
             if len(prev_rk) > len(ranked_items):
-                panel_by_sym = {x['symbol']: x for x in ranked_items}
-                combined = []
-                seen_syms = set()
-                for x in ranked_items:
-                    combined.append(x)
-                    seen_syms.add(x['symbol'])
+                seen_syms = {x['symbol'] for x in ranked_items}
                 for old_item in prev_rk:
                     if old_item['symbol'] not in seen_syms:
-                        combined.append(old_item)
+                        item_copy = dict(old_item)
+                        if item_copy.get('aiScore') is None:
+                            item_copy['aiScore'] = float(item_copy.get('ensembleScore', 50.0))
+                        merged_rankings.append(item_copy)
                         seen_syms.add(old_item['symbol'])
-                combined.sort(key=lambda x: (x.get('ensembleScore', 0.0), x.get('lgbmPred', 0.0)), reverse=True)
-                for i_c, it_c in enumerate(combined):
-                    it_c['rank'] = i_c + 1
-                top_syms = [x['symbol'] for x in combined[:top_k]]
-                tw_map = _compute_weights(top_syms, {x['symbol']: x.get('vol20') for x in combined[:top_k]}, weighting=weighting)
-                for it_c in combined:
-                    it_c['targetWeight'] = tw_map.get(it_c['symbol'], 0.0)
-                merged_rankings = combined
-                top_items = merged_rankings[:top_k]
         except Exception:
-            merged_rankings = ranked_items
+            merged_rankings = list(ranked_items)
+
+    fund_scores = _fundamental_quality_scores(merged_rankings, fundamentals_map)
+    if fund_scores:
+        for item in merged_rankings:
+            base_ai = float(item.get('aiScore') if item.get('aiScore') is not None else item.get('ensembleScore', 50.0))
+            fs = fund_scores.get(item['symbol'])
+            item['fundamentalScore'] = fs
+            # Neutral 50.0 prior for stocks without fundamentals keeps calibrated score scale identical across all stocks
+            eff_fs = fs if fs is not None else 50.0
+            item['ensembleScore'] = round(0.85 * base_ai + 0.15 * eff_fs, 2)
+    else:
+        for item in merged_rankings:
+            item['ensembleScore'] = round(float(item.get('aiScore') if item.get('aiScore') is not None else item.get('ensembleScore', 50.0)), 2)
+
+    merged_rankings.sort(key=lambda x: (x.get('ensembleScore', 0.0), x.get('lgbmPred', 0.0)), reverse=True)
+    for idx, item in enumerate(merged_rankings):
+        item['rank'] = idx + 1
+
+    top_items = merged_rankings[:top_k]
+    target_weights = _compute_weights(
+        [x['symbol'] for x in top_items],
+        {x['symbol']: x.get('vol20') for x in top_items},
+        weighting=weighting,
+    )
+    for item in merged_rankings:
+        item['targetWeight'] = target_weights.get(item['symbol'], 0.0)
 
     # Persist latest rankings for UI and Autopilot Top-K rotation
     ranking_snapshot = {

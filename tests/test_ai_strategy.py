@@ -293,6 +293,28 @@ class AIStrategyTests(unittest.TestCase):
             orders = db.execute('SELECT side FROM paper_orders WHERE account_id=? ORDER BY rowid', (acc_id,)).fetchall()
         self.assertEqual([o['side'] for o in orders], ['buy', 'sell'])
 
+    def test_ai_client_cache_tolerates_micro_ticks_and_recomputes_on_jump(self):
+        from ai_client import AIClient
+        client = AIClient(port=8770, auto_start=False)
+        bars = make_bars(40, start_price=100.0)
+        calls = []
+
+        def fake_req(method, path, body=None, timeout=15.0):
+            calls.append(body['bars'][-1]['close'])
+            return 200, {'score': 65.0, 'direction': 'up', 'fusedReturn': 0.015}
+
+        with patch.object(client, 'ensure_running', return_value=True), \
+             patch.object(client, '_request', side_effect=fake_req):
+            client.predict('US', 'AAPL', bars, cache_ttl=120, move_tolerance=0.004)
+            # 0.1% tick -> should hit cache (no extra RPC)
+            bars_tiny = bars[:-1] + [{**bars[-1], 'close': round(bars[-1]['close'] * 1.001, 4)}]
+            client.predict('US', 'AAPL', bars_tiny, cache_ttl=120, move_tolerance=0.004)
+            self.assertEqual(len(calls), 1)
+            # 1.0% jump -> exceeds 0.4% tolerance -> must recompute
+            bars_jump = bars[:-1] + [{**bars[-1], 'close': round(bars[-1]['close'] * 1.01, 4)}]
+            client.predict('US', 'AAPL', bars_jump, cache_ttl=120, move_tolerance=0.004)
+            self.assertEqual(len(calls), 2)
+
 
 if __name__ == '__main__':
     unittest.main()
