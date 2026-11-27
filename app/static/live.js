@@ -1,0 +1,586 @@
+'use strict';
+const liveEngineState = {
+  tab: 'futures',
+  interval: '15m',
+  radar: [],
+  fAccounts: [],
+  fCreds: [],
+  selectedAccountId: null,
+  qCreds: [],
+  qBindings: [],
+  qStatus: null,
+  selectedQCredId: null,
+};
+
+window.addEventListener('workspace-reset', () => {
+  Object.assign(liveEngineState, {
+    tab: 'futures', interval: '15m', radar: [], fAccounts: [], fCreds: [],
+    selectedAccountId: null, qCreds: [], qBindings: [], qStatus: null, selectedQCredId: null,
+  });
+});
+
+async function liveEnginePage() {
+  const token = state.pageToken;
+  $('#content').innerHTML =
+    heading(
+      'ALL-OFFENSE · ALL-DEFENSE LIVE ENGINE',
+      '⚡ 合约与实盘狂暴引擎',
+      '全攻全守体系：进攻期集中重仓突破 + 浮盈顺势金字塔滚仓；防守期触及 ATR / 均线破位 / 6% 保证金红线立即冷血斩仓绝不扛单。所有 API 密钥均经 SQLCipher 加密存储并脱敏展示。'
+    ) +
+    `<div class="tabs" style="margin-bottom:16px">
+      <button type="button" data-live-tab="futures" class="${liveEngineState.tab === 'futures' ? 'selected' : ''}">🔥 币安 U 本位永续合约（7×24h 双向多空滚仓）</button>
+      <button type="button" data-live-tab="qmt" class="${liveEngineState.tab === 'qmt' ? 'selected' : ''}">🇨🇳 A 股迅投 MiniQMT 实盘与自动跟单网关</button>
+    </div>
+    <div id="live-engine-body"><div class="loading">正在连接实时引擎…</div></div>`;
+
+  document.querySelectorAll('[data-live-tab]').forEach(btn => {
+    btn.onclick = () => {
+      liveEngineState.tab = btn.dataset.liveTab;
+      document.querySelectorAll('[data-live-tab]').forEach(b => b.classList.toggle('selected', b.dataset.liveTab === liveEngineState.tab));
+      if (liveEngineState.tab === 'futures') renderFuturesTab(token);
+      else renderQmtTab(token);
+    };
+  });
+
+  if (liveEngineState.tab === 'futures') await renderFuturesTab(token);
+  else await renderQmtTab(token);
+}
+
+async function renderFuturesTab(token) {
+  const host = $('#live-engine-body');
+  if (!host) return;
+  try {
+    const [radarRes, accRes, credRes] = await Promise.all([
+      api('/api/futures/radar?interval=' + encodeURIComponent(liveEngineState.interval)),
+      api('/api/futures/accounts'),
+      api('/api/futures/credentials'),
+    ]);
+    if (token !== state.pageToken || liveEngineState.tab !== 'futures' || !$('#live-engine-body')) return;
+    liveEngineState.radar = radarRes.pairs || [];
+    liveEngineState.fAccounts = accRes.accounts || [];
+    liveEngineState.fCreds = credRes.credentials || [];
+    if (!liveEngineState.selectedAccountId || !liveEngineState.fAccounts.some(a => a.id === liveEngineState.selectedAccountId)) {
+      liveEngineState.selectedAccountId = liveEngineState.fAccounts[0]?.id || null;
+    }
+  } catch (e) {
+    if ($('#live-engine-body')) $('#live-engine-body').innerHTML = empty('加载币安合约引擎失败：' + e.message);
+    return;
+  }
+
+  const acc = liveEngineState.fAccounts.find(a => a.id === liveEngineState.selectedAccountId) || null;
+  const isMainnet = acc?.mode === 'mainnet';
+  const modeBadge = m => m === 'mainnet' ? '<span class="badge failed">实盘 MAINNET</span>' : (m === 'testnet' ? '<span class="badge waiting_confirmation">币安 TESTNET</span>' : '<span class="badge confirmed">本机零门槛仿真</span>');
+
+  host.innerHTML = `
+    <div class="notice warn">
+      <strong>高杠杆衍生品风险提示</strong>：永续合约支持 1x–50x 杠杆与双向做多/做空，高收益伴随强平风险。建议先在「本机零门槛仿真」或「币安 Testnet」验证参数；实盘主网（Mainnet）每次开仓或启动自动滚仓均强制要求输入 <code>CONFIRM</code> 二次确认。
+    </div>
+
+    <div class="grid">
+      <section class="panel">
+        <div class="panel-head">
+          <h2>1. 合约交易账户</h2>
+          ${acc ? modeBadge(acc.mode) : ''}
+        </div>
+        ${liveEngineState.fAccounts.length ? `
+          <div class="field">
+            <label for="f-acc-select">切换当前合约账户</label>
+            <select id="f-acc-select">
+              ${liveEngineState.fAccounts.map(a => `<option value="${escape(a.id)}" ${a.id === acc?.id ? 'selected' : ''}>${escape(a.name)} · ${a.mode.toUpperCase()} · ${a.leverage}x · 净值 ${money(a.equity)} USDT</option>`).join('')}
+            </select>
+          </div>
+        ` : '<p class="sub">尚未创建合约账户。可直接创建「本机仿真账户」（无需任何 API 密钥，实时接入币安合约盘口体验多空杠杆滚仓），或绑定 Testnet / 实盘密钥。</p>'}
+        <details style="margin-top:10px" ${!liveEngineState.fAccounts.length ? 'open' : ''}>
+          <summary style="cursor:pointer;font-weight:600">+ 新建合约账户（仿真 / Testnet / 实盘）</summary>
+          <form id="f-create-acc-form" style="margin-top:10px">
+            <div class="form-grid">
+              ${field('f-acc-name', '账户名称', '全攻全守 5x 滚仓号', 'text', 'required maxlength="60"')}
+              <div class="field">
+                <label for="f-acc-mode">运行环境</label>
+                <select id="f-acc-mode" name="mode">
+                  <option value="paper" selected>本机实时仿真（无需 API Key）</option>
+                  <option value="testnet">币安模拟盘（Testnet）</option>
+                  <option value="mainnet">币安合约实盘（Mainnet）</option>
+                </select>
+              </div>
+              ${field('f-acc-lev', '默认杠杆倍数（x）', 5, 'number', 'min="1" max="50" step="1" required')}
+              ${field('f-acc-cash', '初始保证金（USDT）', 10000, 'number', 'min="50" max="10000000" required')}
+              <div class="field">
+                <label for="f-acc-cred">绑定币安 API 密钥（仅 Testnet/实盘需选）</label>
+                <select id="f-acc-cred" name="credentialId">
+                  <option value="">— 本机仿真无需密钥 —</option>
+                  ${liveEngineState.fCreds.map(c => `<option value="${escape(c.id)}">${escape(c.name)} (${c.mode.toUpperCase()} · ${escape(c.apiKeyMasked)})</option>`).join('')}
+                </select>
+              </div>
+            </div>
+            <div class="error" id="f-create-acc-err"></div>
+            <button class="primary" type="submit">创建合约账户</button>
+          </form>
+        </details>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>2. 币安 API 密钥保险箱</h2>
+          <span class="pill">SQLCipher 加密 · 脱敏展示</span>
+        </div>
+        ${liveEngineState.fCreds.length ? `
+          <div class="table-scroll" style="max-height:140px">
+            <table>
+              <thead><tr><th>名称</th><th>环境</th><th>API Key</th><th>Secret</th></tr></thead>
+              <tbody>
+                ${liveEngineState.fCreds.map(c => `<tr><td><strong>${escape(c.name)}</strong></td><td>${escape(c.mode.toUpperCase())}</td><td class="mono">${escape(c.apiKeyMasked)}</td><td class="mono">${escape(c.secretMasked)}</td></tr>`).join('')}
+              </tbody>
+            </table>
+          </div>
+        ` : '<p class="sub">暂未录入币安密钥。若仅使用本机实时仿真可跳过；如需连接 demo-fapi.binance.com 或 fapi.binance.com 请在下方添加。</p>'}
+        <details style="margin-top:10px">
+          <summary style="cursor:pointer;font-weight:600">+ 录入币安合约 API Key / Secret</summary>
+          <form id="f-cred-form" style="margin-top:10px">
+            <div class="form-grid">
+              ${field('fc-name', '密钥备注名', 'testnet-dev', 'text', 'required maxlength="50"')}
+              <div class="field"><label for="fc-mode">环境</label><select id="fc-mode"><option value="testnet">Testnet (demo-fapi.binance.com)</option><option value="mainnet">Mainnet (fapi.binance.com)</option></select></div>
+              ${field('fc-key', 'API Key', '', 'password', 'required autocomplete="off" placeholder="输入 Binance API Key"')}
+              ${field('fc-sec', 'Secret Key', '', 'password', 'required autocomplete="off" placeholder="输入 Secret Key（加密落盘）"')}
+            </div>
+            <div class="error" id="f-cred-err"></div>
+            <button type="submit">加密保存密钥</button>
+          </form>
+        </details>
+      </section>
+    </div>
+
+    ${acc ? `
+      <div class="stats" style="margin-top:14px">
+        ${stat('账户动态总权益', money(acc.equity) + ' USDT', (acc.totalReturnPct >= 0 ? '+' : '') + acc.totalReturnPct.toFixed(2) + '% 累计收益率', acc.totalReturnPct >= 0 ? 'green' : 'red')}
+        ${stat('钱包余额 / 可用保证金', money(acc.wallet_balance) + ' / ' + money(acc.availableBalance), '已用保证金 ' + money(acc.usedMargin) + ' USDT')}
+        ${stat('未实现浮动盈亏', (acc.unrealizedPnl >= 0 ? '+' : '') + money(acc.unrealizedPnl) + ' USDT', acc.positions.length + ' 个活跃合约仓位 · ' + acc.leverage + 'x 杠杆', acc.unrealizedPnl >= 0 ? 'green' : 'red')}
+        ${stat('7×24h 自动滚仓引擎', acc.autopilotEnabled ? '运行中 ⚡' : (acc.status === 'risk_paused' ? '熔断暂停' : '已停止'), '单笔止损红线 -' + acc.config.stopLossRoePct + '% ROE')}
+      </div>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>⚡ 全攻全守 7×24h 自动多空滚仓控制（${escape(acc.name)}）</h2>
+          <span class="badge ${acc.autopilotEnabled ? 'confirmed' : 'pending'}">${acc.autopilotEnabled ? '7×24h 巡航中' : '未开启'}</span>
+        </div>
+        <form id="f-auto-form">
+          <div class="form-grid">
+            <div class="field"><label for="fa-interval">信号 K 线周期</label>
+              <select id="fa-interval">
+                ${['5m', '15m', '1h', '4h'].map(iv => `<option value="${iv}" ${acc.config.interval === iv ? 'selected' : ''}>${iv}</option>`).join('')}
+              </select>
+            </div>
+            ${field('fa-leverage', '账户杠杆倍数（x）', acc.leverage, 'number', 'min="1" max="50" step="1" required')}
+            ${field('fa-entryScore', '点火信号最低分（52-92）', acc.config.entryScore, 'number', 'min="52" max="92" step="0.5" required')}
+            ${field('fa-marginPct', '单仓保证金占比（%）', acc.config.marginPct, 'number', 'min="5" max="60" step="1" required')}
+            ${field('fa-maxPositions', '最多同时持仓品种数', acc.config.maxPositions, 'number', 'min="1" max="6" step="1" required')}
+            ${field('fa-stopLossRoePct', '单笔冷血止损红线（ROE %）', acc.config.stopLossRoePct, 'number', 'min="2" max="25" step="0.5" required')}
+            ${field('fa-atrStopMult', 'ATR 破位斩仓倍数', acc.config.atrStopMult, 'number', 'min="0.8" max="4" step="0.1" required')}
+            ${field('fa-maxDrawdownPct', '账户总回撤熔断线（%）', acc.config.maxDrawdownPct, 'number', 'min="5" max="50" step="1" required')}
+            <div class="field"><label for="fa-pyramid">浮盈顺势滚仓加码</label>
+              <select id="fa-pyramid"><option value="1" ${acc.config.pyramidEnabled ? 'selected' : ''}>开启（浮盈达 1.5x ATR 自动顺势滚仓 1 次）</option><option value="0" ${!acc.config.pyramidEnabled ? 'selected' : ''}>关闭</option></select>
+            </div>
+            <div class="field"><label for="fa-short">双向多空权限</label>
+              <select id="fa-short"><option value="1" ${acc.config.allowShort ? 'selected' : ''}>多空全开（暴涨做多 + 暴跌做空）</option><option value="0" ${!acc.config.allowShort ? 'selected' : ''}>仅做多</option></select>
+            </div>
+            ${isMainnet ? field('fa-confirm', '实盘解锁口令（输入 CONFIRM）', '', 'text', 'placeholder="实盘开启必须填 CONFIRM"') : ''}
+          </div>
+          <div class="toolbar">
+            <button type="submit">保存策略参数</button>
+            <button type="button" class="primary" id="fa-start" ${acc.autopilotEnabled ? 'disabled' : ''}>⚡ 开启 7×24h 全攻全守自动滚仓</button>
+            <button type="button" id="fa-stop" ${!acc.autopilotEnabled ? 'disabled' : ''}>停止自动滚仓</button>
+          </div>
+          <div class="error" id="fa-err"></div>
+        </form>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head"><h2>当前合约持仓（${acc.positions.length}）</h2>${isMainnet ? field('f-manual-confirm', '实盘操作口令', '', 'text', 'placeholder="输入 CONFIRM 后点击平仓/下单"') : ''}</div>
+        ${acc.positions.length ? `
+          <div class="table-scroll">
+            <table>
+              <thead><tr><th>合约标的</th><th>方向 / 杠杆</th><th>数量 / 保证金</th><th>开仓均价</th><th>最新标记价</th><th>预估强平价</th><th>滚仓次数</th><th>浮动盈亏 (ROE)</th><th>操作</th></tr></thead>
+              <tbody>
+                ${acc.positions.map(p => `<tr>
+                  <td><strong>${escape(p.symbol)}</strong><div class="mini-label">${escape(p.name)}</div></td>
+                  <td><span class="badge ${p.side === 'LONG' ? 'confirmed' : 'failed'}">${p.side === 'LONG' ? '做多 LONG' : '做空 SHORT'} · ${p.leverage}x</span></td>
+                  <td>${p.quantity}<div class="mini-label">保证金 ${money(p.margin)}U</div></td>
+                  <td>${p.entry_price}</td>
+                  <td>${p.markPrice}</td>
+                  <td class="red">${p.liquidationPrice}</td>
+                  <td>${p.pyramid_count} 次</td>
+                  <td class="${p.unrealizedPnl >= 0 ? 'green' : 'red'}"><strong>${p.unrealizedPnl >= 0 ? '+' : ''}${money(p.unrealizedPnl)} U</strong><div class="mini-label">${p.roePct >= 0 ? '+' : ''}${p.roePct}% ROE</div></td>
+                  <td><button type="button" data-f-close="${escape(p.symbol)}">市价冷血全平</button></td>
+                </tr>`).join('')}
+              </tbody>
+            </table>
+          </div>
+        ` : empty('当前暂无合约持仓。可在下方实时雷达一键重拳做多/做空，或开启上方 7×24h 自动滚仓引擎。')}
+      </section>
+    ` : ''}
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>📡 币安永续合约实时多空点火雷达（${escape(liveEngineState.interval)}）</h2>
+        <div class="toolbar" style="margin:0">
+          <select id="f-radar-interval">
+            ${['5m', '15m', '1h', '4h', '1d'].map(iv => `<option value="${iv}" ${liveEngineState.interval === iv ? 'selected' : ''}>${iv} 周期</option>`).join('')}
+          </select>
+          <button type="button" id="f-radar-refresh">↻ 立即刷新盘口</button>
+        </div>
+      </div>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>合约品种</th><th>标记价格</th><th>24h 涨跌</th><th>资金费率</th><th>多空信号 & 强度</th><th>14周期 ATR / 建议止损距</th><th>信号依据</th><th>闪电委托</th></tr></thead>
+          <tbody>
+            ${liveEngineState.radar.map(r => {
+              const s = r.signal || {};
+              const dirCls = s.direction === 'LONG' ? 'confirmed' : (s.direction === 'SHORT' ? 'failed' : 'pending');
+              const dirTxt = s.direction === 'LONG' ? '做多点火 LONG' : (s.direction === 'SHORT' ? '做空猎杀 SHORT' : '震荡观望');
+              return `<tr>
+                <td><strong>${escape(r.symbol)}</strong><div class="mini-label">${escape(r.name)}</div></td>
+                <td class="mono">${r.markPrice}</td>
+                <td class="${r.changePct >= 0 ? 'green' : 'red'}">${r.changePct >= 0 ? '+' : ''}${Number(r.changePct || 0).toFixed(2)}%</td>
+                <td>${(Number(r.fundingRate || 0) * 100).toFixed(4)}%</td>
+                <td><span class="badge ${dirCls}">${dirTxt} · ${s.score ?? 50}</span></td>
+                <td>${((s.atrPct || 0) * 100).toFixed(2)}% / -${((s.stopDistPct || 0) * 100).toFixed(2)}%</td>
+                <td class="wrap">${escape(s.reason || '—')}</td>
+                <td>
+                  ${acc ? `
+                    <button type="button" data-f-trade="${escape(r.symbol)}" data-f-act="OPEN_LONG">开多</button>
+                    <button type="button" data-f-trade="${escape(r.symbol)}" data-f-act="OPEN_SHORT">开空</button>
+                  ` : '<span class="mini-label">先建账户</span>'}
+                </td>
+              </tr>`;
+            }).join('')}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    ${acc ? `
+      <div class="grid">
+        <section class="panel">
+          <h2>最近合约成交流水</h2>
+          ${acc.orders.length ? `<div class="table-scroll" style="max-height:280px"><table><thead><tr><th>时间</th><th>标的</th><th>动作</th><th>数量 @ 成交价</th><th>已实现盈亏</th><th>原因</th></tr></thead><tbody>${acc.orders.map(o => `<tr><td>${escape(new Date(o.created_at).toLocaleTimeString('zh-CN'))}</td><td><strong>${escape(o.symbol)}</strong></td><td>${escape(o.side)} (${escape(o.position_side)} ${o.leverage}x)</td><td>${o.quantity} @ ${o.price}</td><td class="${o.realized_pnl > 0 ? 'green' : (o.realized_pnl < 0 ? 'red' : '')}">${o.reduce_only ? ((o.realized_pnl >= 0 ? '+' : '') + money(o.realized_pnl - o.fee) + ' U') : '开/加仓'}</td><td class="wrap">${escape(o.reason)}</td></tr>`).join('')}</tbody></table></div>` : empty('暂无合约成交记录。')}
+        </section>
+        <section class="panel">
+          <h2>7×24h 滚仓风控日志</h2>
+          ${acc.events.length ? `<div class="table-scroll" style="max-height:280px"><table><thead><tr><th>时间</th><th>类型</th><th>详情</th></tr></thead><tbody>${acc.events.map(ev => `<tr><td>${escape(new Date(ev.created_at).toLocaleTimeString('zh-CN'))}</td><td>${escape(ev.kind)}</td><td class="wrap">${escape(ev.message)}</td></tr>`).join('')}</tbody></table></div>` : empty('暂无风控事件。')}
+        </section>
+      </div>
+    ` : ''}
+  `;
+
+  if ($('#f-acc-select')) {
+    $('#f-acc-select').onchange = e => {
+      liveEngineState.selectedAccountId = e.target.value;
+      renderFuturesTab(token);
+    };
+  }
+  $('#f-create-acc-form').onsubmit = async e => {
+    e.preventDefault();
+    try {
+      const created = await api('/api/futures/accounts', 'POST', {
+        name: $('#f-acc-name').value.trim(),
+        mode: $('#f-acc-mode').value,
+        leverage: Number($('#f-acc-lev').value),
+        initialBalance: Number($('#f-acc-cash').value),
+        credentialId: $('#f-acc-cred').value || null,
+      });
+      liveEngineState.selectedAccountId = created.id;
+      toast('合约账户已创建！');
+      await renderFuturesTab(token);
+    } catch (err) {
+      $('#f-create-acc-err').textContent = err.message;
+    }
+  };
+  $('#f-cred-form').onsubmit = async e => {
+    e.preventDefault();
+    try {
+      await api('/api/futures/credentials', 'POST', {
+        name: $('#fc-name').value.trim(),
+        mode: $('#fc-mode').value,
+        apiKey: $('#fc-key').value.trim(),
+        secretKey: $('#fc-sec').value.trim(),
+      });
+      toast('币安 API 密钥已加密入库（界面仅脱敏显示）。');
+      await renderFuturesTab(token);
+    } catch (err) {
+      $('#f-cred-err').textContent = err.message;
+    }
+  };
+  $('#f-radar-interval').onchange = e => {
+    liveEngineState.interval = e.target.value;
+    renderFuturesTab(token);
+  };
+  $('#f-radar-refresh').onclick = () => renderFuturesTab(token);
+
+  if (acc) {
+    const collectAutoCfg = () => ({
+      interval: $('#fa-interval').value,
+      entryScore: Number($('#fa-entryScore').value),
+      marginPct: Number($('#fa-marginPct').value),
+      maxPositions: Number($('#fa-maxPositions').value),
+      stopLossRoePct: Number($('#fa-stopLossRoePct').value),
+      atrStopMult: Number($('#fa-atrStopMult').value),
+      maxDrawdownPct: Number($('#fa-maxDrawdownPct').value),
+      pyramidEnabled: $('#fa-pyramid').value === '1',
+      allowShort: $('#fa-short').value === '1',
+    });
+    const sendAuto = async enabled => {
+      try {
+        await api(`/api/futures/accounts/${acc.id}/autopilot`, 'POST', {
+          enabled,
+          leverage: Number($('#fa-leverage').value),
+          config: collectAutoCfg(),
+          confirm: $('#fa-confirm')?.value?.trim() || undefined,
+        });
+        toast(enabled ? '⚡ 7×24h 全攻全守合约自动滚仓已启动！' : '已停止合约自动滚仓。');
+        await renderFuturesTab(token);
+      } catch (err) {
+        $('#fa-err').textContent = err.message;
+      }
+    };
+    $('#f-auto-form').onsubmit = e => { e.preventDefault(); sendAuto(acc.autopilotEnabled); };
+    $('#fa-start').onclick = () => sendAuto(true);
+    $('#fa-stop').onclick = () => sendAuto(false);
+
+    document.querySelectorAll('[data-f-close]').forEach(btn => {
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try {
+          await api(`/api/futures/accounts/${acc.id}/order`, 'POST', {
+            symbol: btn.dataset.fClose,
+            action: 'CLOSE',
+            reason: '手动冷血市价全平',
+            confirm: $('#f-manual-confirm')?.value?.trim() || $('#fa-confirm')?.value?.trim() || undefined,
+          });
+          toast(`${btn.dataset.fClose} 已市价全平！`);
+          await renderFuturesTab(token);
+        } catch (err) {
+          toast(err.message);
+          btn.disabled = false;
+        }
+      };
+    });
+
+    document.querySelectorAll('[data-f-trade]').forEach(btn => {
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try {
+          await api(`/api/futures/accounts/${acc.id}/order`, 'POST', {
+            symbol: btn.dataset.fTrade,
+            action: btn.dataset.fAct,
+            reason: `雷达闪电${btn.dataset.fAct === 'OPEN_LONG' ? '开多' : '开空'}`,
+            confirm: $('#f-manual-confirm')?.value?.trim() || $('#fa-confirm')?.value?.trim() || undefined,
+          });
+          toast(`${btn.dataset.fTrade} 闪电委托已成交！`);
+          await renderFuturesTab(token);
+        } catch (err) {
+          toast(err.message);
+          btn.disabled = false;
+        }
+      };
+    });
+  }
+}
+
+async function renderQmtTab(token) {
+  const host = $('#live-engine-body');
+  if (!host) return;
+  try {
+    const [credRes, bindRes] = await Promise.all([
+      api('/api/qmt/credentials'),
+      api('/api/qmt/bindings'),
+    ]);
+    if (token !== state.pageToken || liveEngineState.tab !== 'qmt' || !$('#live-engine-body')) return;
+    liveEngineState.qCreds = credRes.credentials || [];
+    liveEngineState.qBindings = bindRes.bindings || [];
+    if (!liveEngineState.selectedQCredId || !liveEngineState.qCreds.some(c => c.id === liveEngineState.selectedQCredId)) {
+      liveEngineState.selectedQCredId = liveEngineState.qCreds[0]?.id || null;
+    }
+  } catch (e) {
+    host.innerHTML = empty('读取 MiniQMT 配置失败：' + e.message);
+    return;
+  }
+
+  const cnyAccounts = (state.accounts || []).filter(a => a.currency === 'CNY');
+  const selectedCred = liveEngineState.qCreds.find(c => c.id === liveEngineState.selectedQCredId) || null;
+  const st = liveEngineState.qStatus?.credentialId === selectedCred?.id ? liveEngineState.qStatus.broker : null;
+
+  host.innerHTML = `
+    <div class="notice">
+      <strong>迅投 MiniQMT（XtQuant）跨平台实盘桥接架构</strong><br>
+      由于券商极简版客户端仅提供 Windows 版，项目已内置专用桥接脚本 <code>tools/miniqmt_bridge.py</code>：在运行 MiniQMT 的 Windows 主机启动该脚本后，当前 macOS 工作台即可通过加密令牌实时查询实盘资金持仓、手动报单，或将 A 股「⚡ 全攻全守狂暴进攻」信号毫秒级自动同步至券商实盘！<br>
+      <span class="mono">Windows 实盘启动命令：python tools/miniqmt_bridge.py --qmt-path "D:\\迅投极速交易终端\\userdata_mini" --account 你的资金账号 --token 你的通信密钥 --port 58888</span><br>
+      <span class="mono">本机免客户端联调命令：/usr/bin/python3 tools/miniqmt_bridge.py --dry-run --account 88888888 --token quantlab_demo_key --port 58888</span>
+    </div>
+
+    <div class="grid">
+      <section class="panel">
+        <div class="panel-head"><h2>1. 接入 MiniQMT 终端</h2><span class="pill">Token 加密存储</span></div>
+        ${liveEngineState.qCreds.length ? `
+          <div class="field">
+            <label for="q-cred-select">当前选中 MiniQMT 终端</label>
+            <select id="q-cred-select">
+              ${liveEngineState.qCreds.map(c => `<option value="${escape(c.id)}" ${c.id === selectedCred?.id ? 'selected' : ''}>${escape(c.name)} (${c.mode === 'live' ? '实盘 LIVE' : '仿真 SIM'} · ${escape(c.accountId)} · ${escape(c.bridgeUrl)})</option>`).join('')}
+            </select>
+          </div>
+          <div class="toolbar">
+            <button type="button" class="primary" id="q-ping-btn">🔌 连接检测 & 刷新实盘资产持仓</button>
+          </div>
+        ` : '<p class="sub">尚未配置 MiniQMT 终端，请在下方添加。</p>'}
+        <details style="margin-top:10px" ${!liveEngineState.qCreds.length ? 'open' : ''}>
+          <summary style="cursor:pointer;font-weight:600">+ 新增 MiniQMT 桥接终端</summary>
+          <form id="q-cred-form" style="margin-top:10px">
+            <div class="form-grid">
+              ${field('qc-name', '终端名称', '国金 QMT 极速实盘', 'text', 'required maxlength="50"')}
+              <div class="field"><label for="qc-mode">账户性质</label><select id="qc-mode"><option value="sim">券商模拟 / Dry-Run 联调 (sim)</option><option value="live">真实资金实盘 (live · 需 CONFIRM 锁)</option></select></div>
+              ${field('qc-url', '桥接服务地址', 'http://127.0.0.1:58888', 'text', 'required placeholder="如 http://192.168.1.88:58888"')}
+              ${field('qc-acc', 'A 股资金账号', '88888888', 'text', 'required maxlength="32"')}
+              ${field('qc-tok', '连接密钥 (X-QMT-Token)', '', 'password', 'required minlength="6" autocomplete="off"')}
+            </div>
+            <div class="error" id="q-cred-err"></div>
+            <button type="submit">保存 MiniQMT 配置</button>
+          </form>
+        </details>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head"><h2>2. 绑定 A 股全攻全守自动跟单</h2><span class="pill">Autopilot 镜像直连</span></div>
+        ${cnyAccounts.length && liveEngineState.qCreds.length ? `
+          <form id="q-bind-form">
+            <div class="form-grid">
+              <div class="field"><label for="qb-acc">本地 A 股策略源账户（CNY）</label>
+                <select id="qb-acc">${cnyAccounts.map(a => `<option value="${escape(a.id)}">${escape(a.name)}（净值 ${money(a.cash)}）</option>`).join('')}</select>
+              </div>
+              <div class="field"><label for="qb-cred">目标 MiniQMT 终端</label>
+                <select id="qb-cred">${liveEngineState.qCreds.map(c => `<option value="${escape(c.id)}" ${c.id === selectedCred?.id ? 'selected' : ''}>${escape(c.name)} (${c.mode.toUpperCase()})</option>`).join('')}</select>
+              </div>
+              ${field('qb-scale', '实盘跟单股数比例（1.0 = 1:1 整百取整）', 1.0, 'number', 'min="0.05" max="10" step="0.05" required')}
+              <div class="field"><label for="qb-pmode">报单价格模式</label>
+                <select id="qb-pmode"><option value="latest">最新对手价快速成交 (LATEST_PRICE)</option><option value="limit">触发价限价报单 (FIX_PRICE)</option></select>
+              </div>
+              ${field('qb-confirm', '实盘确认口令（live 模式开启必填 CONFIRM）', '', 'text', 'placeholder="CONFIRM"')}
+            </div>
+            <div class="toolbar">
+              <button type="submit" class="primary">⚡ 开启自动实盘镜像跟单</button>
+              <button type="button" id="qb-disable">关闭跟单</button>
+            </div>
+            <div class="error" id="q-bind-err"></div>
+          </form>
+        ` : '<p class="sub">请先确保至少有 1 个 CNY 模拟账户（在模拟交易页创建）及 1 个 MiniQMT 终端配置。</p>'}
+        ${liveEngineState.qBindings.length ? `
+          <div class="table-scroll" style="margin-top:10px">
+            <table><thead><tr><th>源账户</th><th>跟单比例</th><th>报单方式</th><th>状态</th></tr></thead><tbody>
+              ${liveEngineState.qBindings.map(b => `<tr><td>${escape(cnyAccounts.find(x => x.id === b.accountId)?.name || b.accountId)}</td><td>${b.scaleRatio}x</td><td>${escape(b.priceMode)}</td><td><span class="badge ${b.enabled ? 'confirmed' : 'pending'}">${b.enabled ? '已开启自动跟单' : '已关闭'}</span></td></tr>`).join('')}
+            </tbody></table>
+          </div>
+        ` : ''}
+      </section>
+    </div>
+
+    ${selectedCred ? `
+      <section class="panel">
+        <div class="panel-head"><h2>3. 券商账户实时资产与手动闪电报单（${escape(selectedCred.name)}）</h2><span class="badge ${st?.connected ? 'confirmed' : 'pending'}">${st?.connected ? (st.dryRun ? 'DRY-RUN 已连接' : 'XtQuant 实盘在线') : '点击上方检测连接'}</span></div>
+        ${st ? `
+          <div class="stats">
+            ${stat('券商总资产', money(st.totalAsset) + ' CNY', '资金账号 ' + escape(st.accountId))}
+            ${stat('可用资金', money(st.cash) + ' CNY', '冻结资金 ' + money(st.frozenCash || 0))}
+            ${stat('持仓总市值', money(st.marketValue) + ' CNY', (st.positions?.length || 0) + ' 只实盘持仓')}
+            ${stat('今日委托笔数', (st.orders?.length || 0) + ' 笔', st.dryRun ? '仿真内存撮合' : '迅投柜台回报')}
+          </div>
+        ` : ''}
+        <form id="q-order-form" style="margin-top:12px">
+          <div class="form-grid">
+            ${field('qo-sym', 'A 股代码（如 600519.SH / sz300750）', 'sz300750', 'text', 'required maxlength="16"')}
+            <div class="field"><label for="qo-side">买卖方向</label><select id="qo-side"><option value="BUY">买入 (STOCK_BUY)</option><option value="SELL">卖出 (STOCK_SELL)</option></select></div>
+            ${field('qo-qty', '委托股数（主板/创业100倍，科创200起）', 100, 'number', 'min="100" max="1000000" step="100" required')}
+            <div class="field"><label for="qo-pmode">报价方式</label><select id="qo-pmode"><option value="latest">最新价即时成交</option><option value="limit">指定限价</option></select></div>
+            ${field('qo-price', '限价（最新价模式可填参考价）', 100, 'number', 'min="0" step="0.01"')}
+            ${selectedCred.mode === 'live' ? field('qo-confirm', '实盘口令（必填 CONFIRM）', '', 'text', 'required placeholder="CONFIRM"') : ''}
+          </div>
+          <div class="error" id="qo-err"></div>
+          <button class="primary" type="submit">发送 MiniQMT 委托</button>
+        </form>
+        ${st?.positions?.length ? `<h3 style="margin-top:16px">券商持仓明细</h3><div class="table-scroll"><table><thead><tr><th>证券代码</th><th>总持仓</th><th>可卖股数</th><th>成本均价</th><th>最新市值</th></tr></thead><tbody>${st.positions.map(p => `<tr><td><strong>${escape(p.stockCode)}</strong></td><td>${p.volume}</td><td>${p.canUseVolume}</td><td>${money(p.openPrice)}</td><td>${money(p.marketValue)}</td></tr>`).join('')}</tbody></table></div>` : ''}
+      </section>
+    ` : ''}
+  `;
+
+  if ($('#q-cred-select')) {
+    $('#q-cred-select').onchange = e => {
+      liveEngineState.selectedQCredId = e.target.value;
+      renderQmtTab(token);
+    };
+  }
+  if ($('#q-ping-btn')) {
+    $('#q-ping-btn').onclick = async () => {
+      try {
+        liveEngineState.qStatus = await api('/api/qmt/status?credentialId=' + encodeURIComponent(liveEngineState.selectedQCredId));
+        toast('MiniQMT 终端连接正常，资产与持仓已刷新！');
+        await renderQmtTab(token);
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  }
+  $('#q-cred-form').onsubmit = async e => {
+    e.preventDefault();
+    try {
+      const created = await api('/api/qmt/credentials', 'POST', {
+        name: $('#qc-name').value.trim(),
+        mode: $('#qc-mode').value,
+        bridgeUrl: $('#qc-url').value.trim(),
+        accountId: $('#qc-acc').value.trim(),
+        authToken: $('#qc-tok').value.trim(),
+      });
+      liveEngineState.selectedQCredId = created.id;
+      toast('MiniQMT 终端配置已加密保存。');
+      await renderQmtTab(token);
+    } catch (err) {
+      $('#q-cred-err').textContent = err.message;
+    }
+  };
+  if ($('#q-bind-form')) {
+    const saveBind = async enabled => {
+      try {
+        await api('/api/qmt/bindings', 'POST', {
+          accountId: $('#qb-acc').value,
+          credentialId: $('#qb-cred').value,
+          enabled,
+          scaleRatio: Number($('#qb-scale').value),
+          priceMode: $('#qb-pmode').value,
+          confirm: $('#qb-confirm')?.value?.trim() || undefined,
+        });
+        toast(enabled ? '⚡ A 股自动实盘镜像跟单已开启！' : '已关闭自动跟单。');
+        await renderQmtTab(token);
+      } catch (err) {
+        $('#q-bind-err').textContent = err.message;
+      }
+    };
+    $('#q-bind-form').onsubmit = e => { e.preventDefault(); saveBind(true); };
+    $('#qb-disable').onclick = () => saveBind(false);
+  }
+  if ($('#q-order-form') && selectedCred) {
+    $('#q-order-form').onsubmit = async e => {
+      e.preventDefault();
+      try {
+        const res = await api('/api/qmt/order', 'POST', {
+          credentialId: selectedCred.id,
+          symbol: $('#qo-sym').value.trim(),
+          side: $('#qo-side').value,
+          quantity: Number($('#qo-qty').value),
+          priceMode: $('#qo-pmode').value,
+          price: Number($('#qo-price').value),
+          confirm: $('#qo-confirm')?.value?.trim() || undefined,
+        });
+        toast(`MiniQMT 委托已提交（订单号 ${res.orderId}）！`);
+        if ($('#q-ping-btn')) $('#q-ping-btn').click();
+      } catch (err) {
+        $('#qo-err').textContent = err.message;
+      }
+    };
+  }
+}

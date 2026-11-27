@@ -130,9 +130,37 @@ def _select_diversified(candidates, existing, need, ret_window, corr_cap=0.78, m
     return picked
 
 
-def _compute_weights(symbols, vols, weighting='inv_vol', max_weight=0.25):
+def _compute_weights(symbols, vols, weighting='inv_vol', max_weight=0.25, scores=None):
     if not symbols:
         return {}
+    if weighting == 'alpha_tilt' and scores:
+        # Exponential conviction tilt toward top alpha & high-elasticity leaders
+        raw = {}
+        for idx, s in enumerate(symbols):
+            sc = float(scores.get(s, 0.0))
+            v = vols.get(s)
+            v = float(v) if (v is not None and math.isfinite(v) and v > 0.005) else 0.022
+            elasticity_boost = min(1.45, max(0.85, v / 0.022))
+            rank_decay = math.exp(-0.35 * idx)
+            raw[s] = math.exp(max(-2.0, min(2.0, sc * 1.5))) * rank_decay * elasticity_boost
+        tot = sum(raw.values()) or 1.0
+        weights = {s: raw[s] / tot for s in symbols}
+        cap = max(0.45, max_weight, 1.0 / len(symbols) + 1e-6)
+        for _ in range(4):
+            excess = sum(max(0.0, w - cap) for w in weights.values())
+            if excess <= 1e-9:
+                break
+            uncapped = [s for s, w in weights.items() if w < cap - 1e-9]
+            if not uncapped:
+                break
+            u_sum = sum(weights[s] for s in uncapped) or 1.0
+            for s in weights:
+                if weights[s] >= cap - 1e-9:
+                    weights[s] = cap
+                else:
+                    weights[s] += excess * (weights[s] / u_sum)
+        s_tot = sum(weights.values()) or 1.0
+        return {s: round(w / s_tot, 6) for s, w in weights.items()}
     if weighting != 'inv_vol':
         w = 1.0 / len(symbols)
         return {s: w for s in symbols}
@@ -432,6 +460,7 @@ def run_walk_forward_portfolio(
         [x['symbol'] for x in top_items],
         {x['symbol']: x.get('vol20') for x in top_items},
         weighting=weighting,
+        scores={x['symbol']: (x.get('ensembleScore', 50.0) - 50.0) / 25.0 for x in top_items},
     )
     for item in merged_rankings:
         item['targetWeight'] = target_weights.get(item['symbol'], 0.0)
@@ -527,7 +556,7 @@ def run_walk_forward_portfolio(
                 need = max(0, top_k - len(kept))
                 selected = kept + _select_diversified(non_held, kept, need, ret_win)
 
-            new_weights = _compute_weights(selected, info_t['vols'], weighting=weighting)
+            new_weights = _compute_weights(selected, info_t['vols'], weighting=weighting, scores=scores_t)
             all_syms = set(holdings) | set(new_weights)
             buy_turn = sum(max(0.0, new_weights.get(s, 0.0) - holdings.get(s, 0.0)) for s in all_syms)
             sell_turn = sum(max(0.0, holdings.get(s, 0.0) - new_weights.get(s, 0.0)) for s in all_syms)

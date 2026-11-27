@@ -66,6 +66,7 @@ async function aiModelPage() {
            ${field('pf-rebalance', '调仓周期（交易日）', 15, 'number', 'min="1" max="30" step="1" required')}
            <div class="field"><label for="pf-weighting">组合配权方式</label>
              <select id="pf-weighting" name="weighting">
+               <option value="alpha_tilt">⚡ 进攻型高弹性 Alpha 倾斜加权</option>
                <option value="inv_vol" selected>波动率倒数（Risk Parity）</option>
                <option value="equal">等权分配（Equal Weight）</option>
              </select>

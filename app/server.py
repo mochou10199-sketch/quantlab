@@ -269,7 +269,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not db.execute('SELECT 1 FROM paper_accounts WHERE id=? AND tenant_id=?',(stream[1],user['tenant_id'])).fetchone():raise APIError(404,'模拟账户不存在')
             return self.server.paper_events.stream(self,user['tenant_id'],stream[1],self.server.stop_worker)
         if not path.startswith('/api/') and self.command == 'GET':
-            assets = {'/app.js': ('app.js', 'text/javascript; charset=utf-8'), '/paper-terminal.js': ('paper-terminal.js', 'text/javascript; charset=utf-8'), '/potential.js': ('potential.js', 'text/javascript; charset=utf-8'), '/ai.js': ('ai.js', 'text/javascript; charset=utf-8'), '/style.css': ('style.css', 'text/css; charset=utf-8')}
+            assets = {'/app.js': ('app.js', 'text/javascript; charset=utf-8'), '/paper-terminal.js': ('paper-terminal.js', 'text/javascript; charset=utf-8'), '/potential.js': ('potential.js', 'text/javascript; charset=utf-8'), '/ai.js': ('ai.js', 'text/javascript; charset=utf-8'), '/live.js': ('live.js', 'text/javascript; charset=utf-8'), '/style.css': ('style.css', 'text/css; charset=utf-8')}
             if path=='/protected-storage.js':assets[path]=('protected-storage.js','text/javascript; charset=utf-8')
             name, kind = assets.get(path, ('index.html', 'text/html; charset=utf-8'))
             return self.response(200, (ROOT / 'static' / name).read_bytes(), content_type=kind)
@@ -424,6 +424,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.server.live.api(self, db, user, path, body)
             if path.startswith('/api/potential/'):
                 return self.server.potential.api(self, db, user, path, body)
+            if path.startswith('/api/futures/'):
+                return self.server.futures.api(self, db, user, path, body)
+            if path.startswith('/api/qmt/'):
+                return self.server.qmt.api(self, db, user, path, body)
             if path.startswith('/api/ai/'):
                 return self.ai_routes(db, user, path, body)
             self.quant_routes(db, user, path, body)
@@ -445,8 +449,8 @@ class Handler(BaseHTTPRequestHandler):
             self.server.store.throttle('ai-portfolio:' + user['id'], 6)
             market = self.server.potential.validate_market(str(body.get('market', 'CN')).upper())
             weighting = str(body.get('weighting', 'inv_vol'))
-            if weighting not in ('inv_vol', 'equal'):
-                raise APIError(400, '配权方式必须为 inv_vol 或 equal', 'weighting')
+            if weighting not in ('inv_vol', 'equal', 'alpha_tilt'):
+                raise APIError(400, '配权方式必须为 inv_vol、equal 或 alpha_tilt', 'weighting')
             fundamentals_map = {}
             for row in db.execute('SELECT symbol, data FROM potential_cache WHERE market=?', (market,)):
                 try:
@@ -795,11 +799,16 @@ def make_server(path, port=8765, worker=True, strict_data=True):
     from live_data import LiveData
     server.live = LiveData(server.potential)
     server.ai = AIClient(auto_start=worker)
+    from futures_engine import FuturesService
+    server.futures = FuturesService(server, APIError)
+    from qmt_gateway import QMTGateway
+    server.qmt = QMTGateway(server, APIError)
     from auto_trader import AutoTrader
     server.autopilot=AutoTrader(server,execute_paper_order,APIError)
     server.live.autopilot=server.autopilot
     if worker:
         server.autopilot.start(server.stop_worker)
+        server.futures.start(server.stop_worker)
         server.potential.start(server.stop_worker)
         server.live.start(server.stop_worker)
         def work():
