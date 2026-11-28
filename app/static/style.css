@@ -269,3 +269,7 @@ progress{accent-color:var(--primary)}
 .mode-compare-item.active{border-color:var(--primary);background:#262018}
 .mode-compare-item strong{color:#f0f5fa;display:inline-block;margin-right:6px}
 .mode-inline-note{display:block;margin-top:5px;padding:7px 9px;background:#141e26;border-left:2px solid #f5a33b99;border-radius:4px;color:#b8c7d6;font-size:11px;line-height:1.6}
+.btn-nuclear{background:#471b22!important;border-color:#9e3744!important;color:#ff9ea6!important;font-weight:600}
+.btn-nuclear:hover:not(:disabled){background:#6e2430!important;border-color:#ff6068!important;color:#fff!important}
+.pro-cond-list{max-height:220px;overflow:auto;margin-top:10px}
+.pro-cond-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;border:1px solid var(--line);border-radius:4px;margin-bottom:6px;background:#0e161c;font-size:11px}

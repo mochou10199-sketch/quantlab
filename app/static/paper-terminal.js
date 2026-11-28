@@ -112,7 +112,7 @@ function updatePaperTerminal(){
  const select=$('#order-dataset'),selected=select.value,compatible=state.data.filter(d=>d.currency===a.currency);
  patchPaperRegion(select,options(compatible,selected));if(compatible.some(d=>d.id===selected))select.value=selected;
  const submit=$('#order-form button[type=submit]');if(!submit.hasAttribute('data-paper-busy'))submit.disabled=!compatible.length;
- renderTerminalChart();renderTerminalRisk();loadAutoControl(a.id).catch(e=>toast(e.message));
+ renderTerminalChart();renderTerminalRisk();loadAutoControl(a.id).catch(e=>toast(e.message));loadTerminalProAnalytics(a.id).catch(()=>{});loadTerminalConditionals(a.id).catch(()=>{});
  if(window.scrollX!==scrollX||window.scrollY!==scrollY)window.scrollTo(scrollX,scrollY);
 }
 function renderPaperTerminal(){
@@ -125,13 +125,21 @@ function renderPaperTerminal(){
  const manual=root.querySelector('section:has(#order-form)'),auto=root.querySelector('#auto-control'),exportButton=root.querySelector('#export-account');
  const sections=[...root.querySelectorAll(':scope>section')],positions=sections.find(s=>s.querySelector('h2')?.textContent==='持仓'),orders=sections.find(s=>s.querySelector('h2')?.textContent==='模拟成交记录'),settlements=sections.find(s=>s.querySelector('h2')?.textContent==='待交收资金');
  const pnl=a.equity-a.initial_cash,day=t.daySnapshotPnl,matching=state.accounts.filter(x=>x.currency===a.currency);
- root.innerHTML=`<div class="terminal-heading"><div><div class="eyebrow">PAPER TRADING TERMINAL</div><h1>模拟交易 · 自动交易</h1><p class="sub">${escape(a.name)} · ${paperMarkets[market].name} · ${a.currency} 虚拟资金</p></div><div class="terminal-heading-actions">${terminalMarketButtons()}<select class="terminal-account-select" id="terminal-account-select" aria-label="切换当前市场账户">${options(matching,a.id)}</select><button id="paper-return">账户列表</button><span id="terminal-export-slot"></span></div></div><div class="terminal-workspace"><div class="terminal-main"><div class="stats terminal-assets">${stat('账户总资产',money(a.equity),`<span class="${terminalDirection(pnl)}">${pnl>0?'+':''}${money(pnl)} · ${terminalPercent(a.equity/a.initial_cash-1)}</span>`)}${stat('持仓市值',money(t.marketValue??a.positions.reduce((sum,p)=>sum+p.marketValue,0)),a.positions.length+' 只持仓 · 使用率 '+terminalPercent(t.capitalUsage))}${stat('可用现金',money(a.cash),'待交收 '+money(a.unsettledCash||0))}${stat('今日采样盈亏',day==null?'—':(day>0?'+':'')+money(day),t.dayBaselineAt?'从今日首个采样起算':'尚无当日采样基线',terminalDirection(day))}</div><section class="panel terminal-equity"><div class="panel-head"><h2>账户净值曲线</h2><div class="terminal-chart-tabs">${[['equity','总资产'],['return','累计收益率'],['drawdown','采样回撤'],['usage','资金使用率']].map(([key,label])=>`<button data-equity-metric="${key}" class="${terminalState.metric===key?'selected':''}">${label}</button>`).join('')}</div><div class="terminal-chart-tabs">${[['30','近一月'],['90','近三月'],['365','近一年'],['all','全部']].map(([key,label])=>`<button data-equity-range="${key}" class="${terminalState.range===key?'selected':''}">${label}</button>`).join('')}</div></div><div id="terminal-equity-chart"></div><p class="footer-note">${escape(t.historyNote||'尚无可用的实际采样记录。')} 当前展示最多最近 3000 个存档采样及本次估值。</p></section><div class="terminal-lower"><div id="terminal-positions-slot"></div><section class="panel terminal-watch"><div class="panel-head"><h2>${paperMarkets[market].name} · 股票池</h2><span class="pill">真实来源</span></div><form id="paper-terminal-search"><input id="terminal-query" aria-label="搜索当前市场股票" placeholder="搜索名称或代码" value="${escape(terminalState.query)}" maxlength="100"><button type="submit">搜索</button></form><div id="terminal-stock-pool"></div><p class="footer-note">加入交易后读取真实日线，作为可下单标的。报价保留源时间。</p></section><section class="panel terminal-decisions"><div class="panel-head"><h2>最近交易决策</h2><button id="terminal-latest-decisions" hidden>有新记录 · 查看最新</button><button id="terminal-show-records">成交记录 ↓</button></div><div id="terminal-decision-list">${empty('正在读取实际操作记录…')}</div></section></div><div id="terminal-orders-slot"></div><div id="terminal-settlements-slot"></div><details class="terminal-details"><summary>模拟执行说明与响应耗时</summary><p class="sub">模拟成交仅在已核验的常规交易时段、新鲜报价及有效证券规则下执行。A股次日可卖，港美股卖出资金按交收规则释放。账户资金与成交均为模拟计算。</p><section class="panel" id="execution-latency"></section></details></div><aside class="terminal-side"><div id="terminal-auto-slot"></div><section class="panel terminal-risk"><div class="panel-head"><h2>风险状态</h2><span id="terminal-risk-status" class="pill">等待检查</span></div><div id="terminal-risk-metrics"></div></section><div id="terminal-manual-slot"></div></aside></div>`;
+ root.innerHTML=`<div class="terminal-heading"><div><div class="eyebrow">PAPER TRADING TERMINAL</div><h1>模拟交易 · 自动交易</h1><p class="sub">${escape(a.name)} · ${paperMarkets[market].name} · ${a.currency} 虚拟资金（已启用阶梯分批止盈 + 反马丁动态火力）</p></div><div class="terminal-heading-actions">${terminalMarketButtons()}<select class="terminal-account-select" id="terminal-account-select" aria-label="切换当前市场账户">${options(matching,a.id)}</select><button type="button" class="btn-nuclear" id="paper-panic-flatten" title="停止自动机、撤销全部挂单并市价清仓可卖持仓">🚨 一键清仓避险</button><button id="paper-return">账户列表</button><span id="terminal-export-slot"></span></div></div><div class="terminal-workspace"><div class="terminal-main"><div class="stats terminal-assets">${stat('账户总资产',money(a.equity),`<span class="${terminalDirection(pnl)}">${pnl>0?'+':''}${money(pnl)} · ${terminalPercent(a.equity/a.initial_cash-1)}</span>`)}${stat('持仓市值',money(t.marketValue??a.positions.reduce((sum,p)=>sum+p.marketValue,0)),a.positions.length+' 只持仓 · 使用率 '+terminalPercent(t.capitalUsage))}${stat('可用现金',money(a.cash),'待交收 '+money(a.unsettledCash||0))}${stat('今日采样盈亏',day==null?'—':(day>0?'+':'')+money(day),t.dayBaselineAt?'从今日首个采样起算':'尚无当日采样基线',terminalDirection(day))}</div><section class="panel terminal-equity"><div class="panel-head"><h2>账户净值曲线</h2><div class="terminal-chart-tabs">${[['equity','总资产'],['return','累计收益率'],['drawdown','采样回撤'],['usage','资金使用率']].map(([key,label])=>`<button data-equity-metric="${key}" class="${terminalState.metric===key?'selected':''}">${label}</button>`).join('')}</div><div class="terminal-chart-tabs">${[['30','近一月'],['90','近三月'],['365','近一年'],['all','全部']].map(([key,label])=>`<button data-equity-range="${key}" class="${terminalState.range===key?'selected':''}">${label}</button>`).join('')}</div></div><div id="terminal-equity-chart"></div><p class="footer-note">${escape(t.historyNote||'尚无可用的实际采样记录。')} 当前展示最多最近 3000 个存档采样及本次估值。</p></section><div class="terminal-lower"><div id="terminal-positions-slot"></div><section class="panel terminal-watch"><div class="panel-head"><h2>${paperMarkets[market].name} · 股票池</h2><span class="pill">真实来源</span></div><form id="paper-terminal-search"><input id="terminal-query" aria-label="搜索当前市场股票" placeholder="搜索名称或代码" value="${escape(terminalState.query)}" maxlength="100"><button type="submit">搜索</button></form><div id="terminal-stock-pool"></div><p class="footer-note">加入交易后读取真实日线，作为可下单标的。报价保留源时间。</p></section><section class="panel terminal-decisions"><div class="panel-head"><h2>最近交易决策</h2><button id="terminal-latest-decisions" hidden>有新记录 · 查看最新</button><button id="terminal-show-records">成交记录 ↓</button></div><div id="terminal-decision-list">${empty('正在读取实际操作记录…')}</div></section></div><div id="terminal-orders-slot"></div><div id="terminal-settlements-slot"></div><details class="terminal-details"><summary>模拟执行说明与响应耗时</summary><p class="sub">模拟成交仅在已核验的常规交易时段、新鲜报价及有效证券规则下执行。A股次日可卖，港美股卖出资金按交收规则释放。账户资金与成交均为模拟计算。</p><section class="panel" id="execution-latency"></section></details></div><aside class="terminal-side"><div id="terminal-auto-slot"></div><section class="panel terminal-risk"><div class="panel-head"><h2>实战归因 & 反马丁火力</h2><span id="terminal-sizing-badge" class="badge confirmed">1.00x</span></div><div id="terminal-pro-analytics"><p class="sub">正在核算盈亏归因…</p></div></section><section class="panel terminal-risk"><div class="panel-head"><h2>风险状态</h2><span id="terminal-risk-status" class="pill">等待检查</span></div><div id="terminal-risk-metrics"></div></section><div id="terminal-manual-slot"></div><section class="panel" id="terminal-cond-panel"><div class="panel-head"><h2>🎯 智能条件单 / 预埋狙击</h2><span class="pill">休市可挂</span></div><div id="terminal-cond-form-slot"></div><div id="terminal-cond-list-slot"></div></section></aside></div>`;
  if(!root.querySelector('#market-feed-status'))root.querySelector('.terminal-heading')?.insertAdjacentHTML('afterend','<section class="panel feed-status-panel" id="market-feed-status"><div class="panel-head"><h2>行情接入与延迟</h2><div class="feed-status-actions"><span class="pill warn">公开快照 · 非交易所直连</span><button type="button" id="market-feed-toggle" aria-expanded="true">收起行情状态</button></div></div><div class="feed-status-body"><p class="sub">正在读取行情来源状态…</p></div></section>');
  $('#terminal-export-slot').append(exportButton);$('#terminal-auto-slot').append(auto);$('#terminal-manual-slot').append(manual);
  if(positions)$('#terminal-positions-slot').append(positions);if(orders)$('#terminal-orders-slot').append(orders);if(settlements)$('#terminal-settlements-slot').append(settlements);
  if(positions){patchPaperRegion(positions,terminalPositionsMarkup(a,market));bindTerminalPositionResearch(positions);}
  orders?.querySelectorAll('tbody tr').forEach((row,i)=>{if(a.orders[i]&&row.cells[5])row.cells[5].textContent=terminalPrice(a.orders[i].price,market);});
  bindTerminalMarkets();$('#paper-return').onclick=returnPaperAccounts;
+ $('#paper-panic-flatten').onclick=async()=>{
+  if(!confirm('确定执行「一键清仓避险」？将立即停止自动交易、撤销全部未触发条件挂单，并市价卖出全部可卖持仓（当日买入 T+1 锁定部分将保留）。'))return;
+  try{
+   const res=await api('/api/paper/accounts/'+a.id+'/flatten','POST',{});
+   toast(`已避险：停机 + 撤单 ${res.cancelledConditionals} 笔 + 市价平仓 ${res.closedPositions.length} 只`);
+   state.account=await api('/api/paper/accounts/'+a.id);showAccount();
+  }catch(e){toast(e.message);}
+ };
  $('#terminal-account-select').onchange=async event=>{const identity=event.target.value;try{const value=await api('/api/paper/accounts/'+identity);if($('#terminal-account-select')?.value!==identity)return;state.account=value;showAccount();}catch(e){toast(e.message);}};
  document.querySelectorAll('[data-equity-metric]').forEach(b=>b.onclick=()=>{terminalState.metric=b.dataset.equityMetric;renderTerminalChart();});
  document.querySelectorAll('[data-equity-range]').forEach(b=>b.onclick=()=>{terminalState.range=b.dataset.equityRange;renderTerminalChart();});
@@ -139,7 +147,7 @@ function renderPaperTerminal(){
  $('#terminal-latest-decisions').onclick=flushTerminalDecisions;
  $('#terminal-decision-list').addEventListener('scroll',()=>{if($('#terminal-decision-list')?.scrollTop<=2)flushTerminalDecisions();},{passive:true});
  $('#paper-terminal-search').onsubmit=event=>{event.preventDefault();terminalState.query=$('#terminal-query').value;loadTerminalPool().catch(e=>toast(e.message));};
- renderTerminalChart();renderTerminalRisk();renderTradeLatency().catch(()=>{});renderMarketFeedStatus().catch(()=>{});
+ renderTerminalChart();renderTerminalRisk();renderTradeLatency().catch(()=>{});renderMarketFeedStatus().catch(()=>{});renderTerminalCondForm(a.id,market);loadTerminalProAnalytics(a.id).catch(()=>{});loadTerminalConditionals(a.id).catch(()=>{});
  if(terminalState.poolMarket===market)renderTerminalPool();else loadTerminalPool().catch(e=>toast(e.message));
  startTerminalPoolUpdates();
 }
@@ -244,4 +252,71 @@ function bindTerminalPositionResearch(root){root?.querySelectorAll('[data-termin
 function startTerminalPoolUpdates(){
  const token=state.pageToken;if(terminalState.timerToken===token)return;terminalState.timerToken=token;
  const tick=async()=>{if(token!==state.pageToken||location.pathname!=='/paper'||!state.account){if(terminalState.timerToken===token)terminalState.timerToken=null;return;}try{await loadTerminalPool();await renderMarketFeedStatus();}catch(e){if($('#terminal-stock-pool'))$('#terminal-stock-pool').dataset.updateError=e.message;}if(token===state.pageToken)setTimeout(tick,5000);};setTimeout(tick,5000);
+}
+async function loadTerminalProAnalytics(accountId){
+ const target=$('#terminal-pro-analytics');if(!target)return;
+ const d=await api('/api/paper/accounts/'+accountId+'/analytics');
+ if(state.account?.id!==accountId||!$('#terminal-pro-analytics'))return;
+ const sz=d.sizing||{multiplier:1,label:'标准火力 1.00x',regime:'normal'};
+ const badge=$('#terminal-sizing-badge');
+ if(badge){
+  setPaperText(badge,sz.label);
+  badge.className='badge '+(sz.regime==='hot_hand'?'confirmed':sz.regime==='normal'?'waiting_confirmation':'failed');
+ }
+ patchPaperRegion(target,`<dl>${[
+  ['完成回合胜率',d.winRate==null?'尚无平仓':(d.winRate*100).toFixed(1)+'% ('+d.winCount+'胜/'+d.lossCount+'负)'],
+  ['盈亏比 (Profit Factor)',d.profitFactor==null?'—':d.profitFactor.toFixed(2)],
+  ['单笔平均期望值',money(d.expectancy)+' '+state.account.currency],
+  ['已实现净盈亏',(d.realizedNetPnl>=0?'+':'')+money(d.realizedNetPnl)+' '+state.account.currency],
+  ['累计手续费磨损',money(d.totalFees)+' ('+d.feeDragPct+'%)'],
+  ['最长连胜 / 连亏',d.maxWinStreak+' 连胜 / '+d.maxLossStreak+' 连亏'],
+ ].map(([k,v])=>`<div><dt>${k}</dt><dd>${v}</dd></div>`).join('')}</dl><p class="footer-note">反马丁机制：连胜顺风期自动加码至 1.15x，连亏 ≥2 笔自动缩仓至 0.65x/0.45x 防连续回撤。</p>`);
+}
+function renderTerminalCondForm(accountId,market){
+ const slot=$('#terminal-cond-form-slot');if(!slot)return;
+ const defSym=market==='CN'?'sz300750':market==='HK'?'00700':'NVDA';
+ const defLot=market==='US'?10:100;
+ const condNotes={
+  limit_buy:'回踩限价低吸：当源报价跌至 ≤ 触发价时自动买入，适合埋伏强势股均线回踩。',
+  stop_buy:'放量突破追入：当源报价向上涨破 ≥ 触发价时自动追入，适合狙击平台/前高突破瞬间。',
+  take_profit:'目标价止盈：当源报价涨至 ≥ 触发价时自动卖出锁定利润。',
+  stop_loss:'破位保护止损：当源报价跌破 ≤ 触发价时自动冷血止损离场。',
+  oco:'OCO 二选一双边保护：同时挂出上方止盈单与下方止损单，任一端触发成交立即自动撤销另一端！'
+ };
+ slot.innerHTML=`<form id="paper-cond-form"><div class="form-grid"><div class="field" style="grid-column:1/-1"><label for="pc-type">挂单策略类型</label><select id="pc-type"><option value="stop_buy">突破前高追入 (Stop Buy ≥)</option><option value="limit_buy">回踩均线低吸 (Limit Buy ≤)</option><option value="oco">OCO 止盈+止损二选一保护</option><option value="take_profit">单边目标止盈 (TP ≥)</option><option value="stop_loss">单边破位止损 (SL ≤)</option></select><small class="mode-inline-note" id="pc-type-note">${condNotes.stop_buy}</small></div>${field('pc-sym','股票代码',defSym,'text','required maxlength="16"')}${field('pc-qty','委托股数',defLot,'number','min="1" max="10000000" step="1" required')}${field('pc-trig','主触发价',100,'number','min="0.01" step="0.01" required')}<div class="field" id="pc-sec-wrap" hidden><label for="pc-sec">第二触发价（OCO 止损价）</label><input id="pc-sec" type="number" min="0.01" step="0.01" value="90"></div></div><div class="error" id="pc-err"></div><button type="submit" class="primary" style="width:100%;margin-top:8px">🎯 提交预埋条件单</button></form>`;
+ $('#pc-type').onchange=e=>{
+  const v=e.target.value;
+  $('#pc-type-note').textContent=condNotes[v]||'';
+  $('#pc-sec-wrap').hidden=(v!=='oco');
+ };
+ $('#paper-cond-form').onsubmit=async e=>{
+  e.preventDefault();
+  try{
+   const otype=$('#pc-type').value;
+   await api('/api/paper/accounts/'+accountId+'/conditional-orders','POST',{
+    symbol:$('#pc-sym').value.trim(),
+    orderType:otype,
+    quantity:Number($('#pc-qty').value),
+    triggerPrice:Number($('#pc-trig').value),
+    secondaryPrice:otype==='oco'?Number($('#pc-sec').value):undefined,
+   });
+   $('#pc-err').textContent='';
+   toast('🎯 智能条件挂单已生效，开盘满足条件自动触发！');
+   await loadTerminalConditionals(accountId);
+  }catch(err){$('#pc-err').textContent=err.message;}
+ };
+}
+async function loadTerminalConditionals(accountId){
+ const slot=$('#terminal-cond-list-slot');if(!slot)return;
+ const res=await api('/api/paper/accounts/'+accountId+'/conditional-orders');
+ if(state.account?.id!==accountId||!$('#terminal-cond-list-slot'))return;
+ const rows=res.orders||[];
+ const typeLabel={limit_buy:'低吸买≤',stop_buy:'突破买≥',take_profit:'止盈卖≥',stop_loss:'止损卖≤'};
+ const stLabel={open:'盯盘中',triggered:'已触发',cancelled:'已撤单',cancelled_oco:'OCO联动撤'};
+ slot.innerHTML=rows.length?`<div class="pro-cond-list">${rows.slice(0,12).map(r=>`<div class="pro-cond-item"><div><strong>${escape(r.symbol)}</strong> · ${escape(typeLabel[r.order_type]||r.order_type)} <b>${r.trigger_price}</b> (${r.quantity}股)<div class="mini-label">${escape(stLabel[r.status]||r.status)}${r.oco_group?' · OCO组':''}</div></div>${r.status==='open'?`<button type="button" data-pc-cancel="${escape(r.id)}">撤单</button>`:''}</div>`).join('')}</div>`:'<p class="footer-note">暂无预埋条件挂单。休市期间也可提前设好次日开盘狙击价。</p>';
+ slot.querySelectorAll('[data-pc-cancel]').forEach(btn=>btn.onclick=async()=>{
+  btn.disabled=true;
+  try{await api(`/api/paper/accounts/${accountId}/conditional-orders/${btn.dataset.pcCancel}/cancel`,'POST',{});toast('条件挂单已撤销');await loadTerminalConditionals(accountId);}
+  catch(e){toast(e.message);btn.disabled=false;}
+ });
 }

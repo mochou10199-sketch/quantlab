@@ -1,11 +1,16 @@
-"""Binance USDⓈ-M Perpetual Futures 7x24h Long/Short Engine (Paper + Testnet + Mainnet).
+"""Binance USDⓈ-M Perpetual Futures 7x24h Long/Short Pro Engine (Paper + Testnet + Mainnet).
 
-Implements the user's All-Offense All-Defense ("全攻全守") derivatives philosophy:
-- Concentrated Top-K breakout offense (bidirectional LONG & SHORT with configurable 1x-20x leverage)
-- Floating-profit pyramiding (1順势滚仓加码 tranche with automatic breakeven lock)
-- Cold-blooded ATR / EMA trend-break / ROE hard-stop cuts (never bag-holding leveraged losers)
+Capabilities:
+- Institutional Order-Flow & Whale Positioning (`/futures/data/topLongShortPositionRatio`,
+  `/futures/data/takerlongshortRatio`, `/futures/data/openInterestHist`) + Kronos/LightGBM AI fusion
+- Concentrated Top-K breakout offense (bidirectional LONG & SHORT with configurable 1x-50x leverage)
+- Partial Scale-Out (50% profit lock at Target 1 + risk-free runner) & Floating-Profit Pyramiding
+- Anti-Martingale dynamic streak sizing (hot-hand boost / consecutive-loss shield)
+- Smart Conditional & OCO Sniper Orders + Panic Flatten nuclear button + Long/Short PnL attribution
 - Strict Binance API compliance: `agent-` clientOrderIds, masked keys, SQLCipher storage, Mainnet `CONFIRM` gate.
 """
+from concurrent.futures import ThreadPoolExecutor
+import gzip
 import hashlib
 import hmac
 import json
@@ -20,11 +25,12 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 
+from trade_analytics import analyze_futures_orders
+
 MAINNET_BASE = 'https://fapi.binance.com'
 TESTNET_BASE = 'https://demo-fapi.binance.com'
 SKILL_USER_AGENT = 'binance-derivatives-trading-usds-futures/1.0.0 (Skill)'
 
-# Liquid USDⓈ-M Perpetual pairs with exact stepSize & price precision
 FUTURES_UNIVERSE = {
     'BTCUSDT':  {'name': 'Bitcoin 永续',   'qtyStep': 0.001, 'minQty': 0.001, 'priceDec': 2},
     'ETHUSDT':  {'name': 'Ethereum 永续',  'qtyStep': 0.001, 'minQty': 0.005, 'priceDec': 2},
@@ -43,18 +49,19 @@ FUTURES_UNIVERSE = {
 FUTURES_DEFAULTS = {
     'interval': '15m',
     'entryScore': 66.0,
-    'marginPct': 35.0,       # % of equity allocated as margin per position
-    'reservePct': 15.0,      # minimum free margin buffer %
-    'maxPositions': 2,       # concentrated heavy offense
-    'stopLossRoePct': 6.0,   # cold-blooded max ROE loss per position (e.g. 6% margin loss; at 5x = 1.2% price move)
-    'atrStopMult': 1.6,      # ATR stop multiplier
-    'trailingMult': 1.8,     # Chandelier trailing ATR multiplier
-    'pyramidEnabled': True,  # floating-profit pyramiding
-    'allowShort': True,      # bidirectional long & short
-    'maxDrawdownPct': 22.0,  # account circuit breaker
+    'marginPct': 35.0,
+    'reservePct': 15.0,
+    'maxPositions': 2,
+    'stopLossRoePct': 6.0,
+    'atrStopMult': 1.6,
+    'trailingMult': 1.8,
+    'pyramidEnabled': True,
+    'scaleOutEnabled': True,
+    'allowShort': True,
+    'maxDrawdownPct': 22.0,
     'dailyLossPct': 10.0,
     'intervalSeconds': 15,
-    'takerFeeBps': 4.0,      # 0.04% Binance USDⓈ-M taker fee
+    'takerFeeBps': 4.0,
 }
 
 FUTURES_LIMITS = {
@@ -77,7 +84,6 @@ def iso_now():
 
 
 def make_client_order_id():
-    """Skill requirement: newClientOrderId must always start with `agent-` + 18 alphanumeric chars."""
     alphabet = string.ascii_letters + string.digits
     return 'agent-' + ''.join(secrets.choice(alphabet) for _ in range(18))
 
@@ -112,8 +118,8 @@ def _ema(values, span):
     return out
 
 
-def evaluate_futures_bars(symbol, bars, funding_rate=0.0):
-    """Strictly causal bidirectional (LONG / SHORT) breakout & momentum ignition evaluator."""
+def evaluate_futures_bars(symbol, bars, funding_rate=0.0, flow=None, ai_pred=None):
+    """Strictly causal bidirectional (LONG / SHORT) evaluator fusing price, whale flow, OI & Kronos AI."""
     if not bars or len(bars) < 35:
         return {
             'symbol': symbol,
@@ -125,6 +131,7 @@ def evaluate_futures_bars(symbol, bars, funding_rate=0.0):
             'ema10': None,
             'ema20': None,
             'volRatio': 1.0,
+            'flow': flow or {},
             'reason': 'K 线样本不足',
         }
     closes = [float(b['close']) for b in bars]
@@ -137,7 +144,6 @@ def evaluate_futures_bars(symbol, bars, funding_rate=0.0):
     ema20 = _ema(closes, 20)[-1]
     ema55 = _ema(closes, min(55, len(closes)))[-1]
 
-    # 14-bar ATR %
     trs = []
     for i in range(max(1, len(bars) - 14), len(bars)):
         c_prev = closes[i - 1]
@@ -146,7 +152,6 @@ def evaluate_futures_bars(symbol, bars, funding_rate=0.0):
     atr_pct = sum(trs) / len(trs) if trs else 0.012
     atr_pct = max(0.003, min(0.12, atr_pct))
 
-    # Prior 20-bar Donchian channel (excluding current bar to avoid self-comparison)
     prev_high20 = max(highs[-21:-1]) if len(highs) >= 21 else max(highs[:-1])
     prev_low20 = min(lows[-21:-1]) if len(lows) >= 21 else min(lows[:-1])
 
@@ -156,7 +161,6 @@ def evaluate_futures_bars(symbol, bars, funding_rate=0.0):
     ret3 = price / closes[-4] - 1.0 if len(closes) >= 4 else 0.0
     ret12 = price / closes[-13] - 1.0 if len(closes) >= 13 else 0.0
 
-    # Directional impulse z-score normalized by ATR
     norm_ret3 = ret3 / max(0.004, atr_pct * 1.7)
     norm_ret12 = ret12 / max(0.008, atr_pct * 3.4)
 
@@ -206,22 +210,56 @@ def evaluate_futures_bars(symbol, bars, funding_rate=0.0):
             short_pts += boost
             reasons.append(f'放量 {vol_ratio:.1f}x 下杀')
 
-    # Funding squeeze edge: crowded shorts (negative funding) fuel upside squeeze; crowded longs (>0.04%) fuel long-squeeze
-    if funding_rate <= -0.0002 and long_pts > 58:
+    if funding_rate <= -0.0002 and long_pts > 56:
         long_pts += 4.5
-        reasons.append('负费率逼空加成')
-    elif funding_rate >= 0.0004 and short_pts > 58:
+        reasons.append('负费率逼空')
+    elif funding_rate >= 0.0004 and short_pts > 56:
         short_pts += 4.5
-        reasons.append('高正费率多头拥挤')
+        reasons.append('高费率拥挤')
+
+    # Whale & Order-Flow Institutional Factors (Top Trader L/S Ratio + Taker Buy/Sell + OI Delta)
+    if flow:
+        top_r = flow.get('topPositionRatio')
+        taker_r = flow.get('takerBuySellRatio')
+        oi_chg = flow.get('oiChangePct')
+        if taker_r is not None and taker_r >= 1.14:
+            long_pts += 5.5
+            reasons.append(f'主动买盘吃单 {taker_r:.2f}x')
+        elif taker_r is not None and taker_r <= 0.88:
+            short_pts += 5.5
+            reasons.append(f'主动卖盘砸盘 {taker_r:.2f}x')
+        if top_r is not None and top_r >= 1.25 and ret3 >= 0:
+            long_pts += 4.0
+            reasons.append(f'大户多空比 {top_r:.2f}')
+        elif top_r is not None and top_r <= 0.92 and ret3 <= 0:
+            short_pts += 4.0
+            reasons.append(f'大户偏空 {top_r:.2f}')
+        if oi_chg is not None and oi_chg >= 0.8:
+            if ret3 >= 0:
+                long_pts += 4.0
+                reasons.append(f'OI增仓 +{oi_chg:.1f}%')
+            else:
+                short_pts += 4.0
+                reasons.append(f'空头增仓 +{oi_chg:.1f}%')
+
+    # Local Kronos + LightGBM Time-Series Foundation Model Resonance
+    if ai_pred and isinstance(ai_pred, dict):
+        f_ret = float(ai_pred.get('fusedReturn') or 0.0)
+        if ai_pred.get('direction') == 'up' and f_ret >= 0.003:
+            long_pts += 6.5
+            reasons.append(f'Kronos AI看涨({f_ret*100:+.1f}%)')
+        elif ai_pred.get('direction') == 'down' and f_ret <= -0.003:
+            short_pts += 6.5
+            reasons.append(f'Kronos AI看跌({f_ret*100:+.1f}%)')
 
     if long_pts >= short_pts and long_pts >= 56.0:
         direction = 'LONG'
-        score = min(98.0, round(long_pts, 1))
+        score = min(99.0, round(long_pts, 1))
         if not reasons:
             reasons.append('均线多头顺势推进')
     elif short_pts > long_pts and short_pts >= 56.0:
         direction = 'SHORT'
-        score = min(98.0, round(short_pts, 1))
+        score = min(99.0, round(short_pts, 1))
         if not reasons:
             reasons.append('均线空头破位加速')
     else:
@@ -243,6 +281,8 @@ def evaluate_futures_bars(symbol, bars, funding_rate=0.0):
         'volRatio': round(vol_ratio, 2),
         'ret3Pct': round(ret3 * 100.0, 2),
         'ret12Pct': round(ret12 * 100.0, 2),
+        'flow': flow or {},
+        'aiFusedReturn': ai_pred.get('fusedReturn') if isinstance(ai_pred, dict) else None,
         'reason': ' · '.join(reasons),
     }
 
@@ -251,27 +291,42 @@ class BinanceFuturesClient:
     def __init__(self):
         self._ticker_cache = (0.0, {})
         self._kline_cache = {}
+        self._flow_cache = {}
         self._lock = threading.Lock()
 
-    def _http_json(self, url, method='GET', headers=None, timeout=6.0):
-        req_headers = {'User-Agent': SKILL_USER_AGENT, 'Accept': 'application/json'}
+    def _http_json(self, url, method='GET', headers=None, timeout=7.0):
+        req_headers = {'User-Agent': SKILL_USER_AGENT, 'Accept': 'application/json', 'Accept-Encoding': 'gzip'}
         if headers:
             req_headers.update(headers)
-        req = urllib.request.Request(url, method=method, headers=req_headers)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read().decode('utf-8')
-                return json.loads(raw) if raw else {}
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode('utf-8', errors='replace')
+        last_err = None
+        for attempt in range(2):
+            req = urllib.request.Request(url, method=method, headers=req_headers)
             try:
-                parsed = json.loads(detail)
-                msg = parsed.get('msg') or detail
-            except Exception:
-                msg = detail
-            raise RuntimeError(f'Binance API HTTP {exc.code}: {msg}') from None
-        except Exception as exc:
-            raise RuntimeError(f'Binance 网络连接异常: {exc}') from None
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    raw_bytes = resp.read()
+                    if resp.headers.get('Content-Encoding', '').lower() == 'gzip':
+                        raw_bytes = gzip.decompress(raw_bytes)
+                    raw = raw_bytes.decode('utf-8')
+                    return json.loads(raw) if raw else {}
+            except urllib.error.HTTPError as exc:
+                detail = exc.read()
+                if exc.headers and exc.headers.get('Content-Encoding', '').lower() == 'gzip':
+                    try:
+                        detail = gzip.decompress(detail)
+                    except Exception:
+                        pass
+                text = detail.decode('utf-8', errors='replace')
+                try:
+                    msg = json.loads(text).get('msg') or text
+                except Exception:
+                    msg = text
+                raise RuntimeError(f'Binance API HTTP {exc.code}: {msg}') from None
+            except Exception as exc:
+                last_err = exc
+                if attempt == 0 and method == 'GET':
+                    time.sleep(0.2)
+                    continue
+        raise RuntimeError(f'Binance 网络连接异常: {last_err}') from None
 
     def public_market_map(self, cache_ttl=4.0):
         now_m = time.monotonic()
@@ -329,6 +384,42 @@ class BinanceFuturesClient:
             self._kline_cache[key] = (now_m, bars)
         return bars
 
+    def institutional_flow(self, symbol, period='15m', cache_ttl=45.0):
+        """Fetch Top Trader Long/Short Position Ratio, Taker Buy/Sell Ratio & OI Change %."""
+        p_norm = period if period in ('5m', '15m', '30m', '1h', '2h', '4h', '1d') else '15m'
+        key = (symbol, p_norm)
+        now_m = time.monotonic()
+        with self._lock:
+            cached = self._flow_cache.get(key)
+            if cached and now_m - cached[0] < cache_ttl:
+                return cached[1]
+        flow = {'topPositionRatio': None, 'takerBuySellRatio': None, 'oiChangePct': None}
+        qs = urllib.parse.urlencode({'symbol': symbol, 'period': p_norm, 'limit': 2})
+        try:
+            top_rows = self._http_json(f'{MAINNET_BASE}/futures/data/topLongShortPositionRatio?{qs}', timeout=3.5)
+            if top_rows and isinstance(top_rows, list):
+                flow['topPositionRatio'] = round(float(top_rows[-1].get('longShortRatio') or 1.0), 3)
+        except Exception:
+            pass
+        try:
+            tk_rows = self._http_json(f'{MAINNET_BASE}/futures/data/takerlongshortRatio?{qs}', timeout=3.5)
+            if tk_rows and isinstance(tk_rows, list):
+                flow['takerBuySellRatio'] = round(float(tk_rows[-1].get('buySellRatio') or 1.0), 3)
+        except Exception:
+            pass
+        try:
+            oi_rows = self._http_json(f'{MAINNET_BASE}/futures/data/openInterestHist?{qs}', timeout=3.5)
+            if oi_rows and isinstance(oi_rows, list) and len(oi_rows) >= 2:
+                oi0 = float(oi_rows[-2].get('sumOpenInterest') or 0.0)
+                oi1 = float(oi_rows[-1].get('sumOpenInterest') or 0.0)
+                if oi0 > 0:
+                    flow['oiChangePct'] = round((oi1 / oi0 - 1.0) * 100.0, 2)
+        except Exception:
+            pass
+        with self._lock:
+            self._flow_cache[key] = (now_m, flow)
+        return flow
+
     def signed_request(self, method, path, params, api_key, secret_key, testnet=True):
         base = TESTNET_BASE if testnet else MAINNET_BASE
         payload = dict(params or {})
@@ -347,6 +438,7 @@ class FuturesService:
         self.error = error_cls
         self.client = BinanceFuturesClient()
         self.wakeup = threading.Event()
+        self._radar_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix='futures-radar')
 
     def _event(self, db, account_id, kind, message, detail=None):
         db.execute(
@@ -391,6 +483,7 @@ class FuturesService:
         total_upnl = 0.0
         for p in db.execute('SELECT * FROM futures_positions WHERE account_id=? AND quantity>0', (acc['id'],)):
             pos = dict(p)
+            pos.setdefault('scale_out_stage', 0)
             mk = (live_map.get(pos['symbol']) or {}).get('markPrice') or pos['entry_price']
             notional = mk * pos['quantity']
             direction_mult = 1.0 if pos['side'] == 'LONG' else -1.0
@@ -411,10 +504,25 @@ class FuturesService:
 
         equity = acc['wallet_balance'] + total_upnl
         available = max(0.0, acc['wallet_balance'] - total_margin + min(0.0, total_upnl))
-        orders = [
+        orders_desc = [
             dict(r)
             for r in db.execute(
-                'SELECT id,client_order_id,symbol,side,position_side,reduce_only,quantity,price,leverage,fee,realized_pnl,mode,reason,exchange_order_id,created_at FROM futures_orders WHERE account_id=? ORDER BY created_at DESC LIMIT 60',
+                'SELECT id,client_order_id,symbol,side,position_side,reduce_only,quantity,price,leverage,fee,realized_pnl,mode,reason,exchange_order_id,created_at FROM futures_orders WHERE account_id=? ORDER BY created_at DESC LIMIT 80',
+                (acc['id'],),
+            )
+        ]
+        all_chron = [
+            dict(r)
+            for r in db.execute(
+                'SELECT symbol,side,position_side,reduce_only,quantity,price,fee,realized_pnl FROM futures_orders WHERE account_id=? ORDER BY rowid ASC',
+                (acc['id'],),
+            )
+        ]
+        analytics = analyze_futures_orders(all_chron, acc['initial_balance'])
+        cond_orders = [
+            dict(r)
+            for r in db.execute(
+                'SELECT id,symbol,order_type,action,trigger_price,margin_usdt,leverage,oco_group,status,note,created_at,updated_at FROM futures_conditional_orders WHERE account_id=? ORDER BY created_at DESC LIMIT 40',
                 (acc['id'],),
             )
         ]
@@ -432,13 +540,15 @@ class FuturesService:
             unrealizedPnl=round(total_upnl, 2),
             totalReturnPct=round((equity / max(1.0, acc['initial_balance']) - 1.0) * 100.0, 2),
             positions=positions,
-            orders=orders,
+            orders=orders_desc[:60],
+            conditionalOrders=cond_orders,
+            analytics=analytics,
             events=events,
         )
         return acc
 
     def execute_order(self, db, tenant, account_row, symbol, action, margin_usdt=None, leverage=None, reason='手动合约委托', confirm=None):
-        """Execute OPEN_LONG, OPEN_SHORT, ADD_LONG, ADD_SHORT, or CLOSE on Paper / Testnet / Mainnet."""
+        """Execute OPEN_LONG, OPEN_SHORT, ADD_LONG, ADD_SHORT, REDUCE_HALF, or CLOSE."""
         if symbol not in FUTURES_UNIVERSE:
             raise self.error(400, f'不支持的合约标的：{symbol}')
         spec = FUTURES_UNIVERSE[symbol]
@@ -460,11 +570,17 @@ class FuturesService:
         client_oid = make_client_order_id()
         ex_oid = None
 
-        if action == 'CLOSE':
+        if action in ('CLOSE', 'REDUCE_HALF'):
             if not pos or pos['quantity'] <= 0:
                 raise self.error(409, f'{symbol} 当前无持仓可平')
             close_side = 'SELL' if pos['side'] == 'LONG' else 'BUY'
-            qty = float(pos['quantity'])
+            full_qty = float(pos['quantity'])
+            if action == 'REDUCE_HALF':
+                qty = round_step(full_qty * 0.5, spec['qtyStep'])
+                if qty < spec['minQty'] or (full_qty - qty) < spec['minQty']:
+                    raise self.error(409, f'{symbol} 持仓量不足以拆分减半仓')
+            else:
+                qty = full_qty
             fill_price = round(mark_price * (0.9997 if close_side == 'SELL' else 1.0003), spec['priceDec'])
             if mode in ('testnet', 'mainnet'):
                 _, cred_cfg = self._credential(db, tenant, account_row['credential_id'])
@@ -481,25 +597,33 @@ class FuturesService:
             fee = fill_price * qty * fee_rate
             new_wallet = max(0.0, account_row['wallet_balance'] + pnl - fee)
             db.execute('UPDATE futures_accounts SET wallet_balance=?,updated_at=? WHERE id=?', (new_wallet, iso_now(), account_row['id']))
-            db.execute('DELETE FROM futures_positions WHERE account_id=? AND symbol=?', (account_row['id'], symbol))
+            if action == 'REDUCE_HALF':
+                rem_qty = round(full_qty - qty, 6)
+                rem_margin = round(pos['margin'] * (rem_qty / full_qty), 4)
+                db.execute(
+                    'UPDATE futures_positions SET quantity=?,margin=?,scale_out_stage=1,updated_at=? WHERE account_id=? AND symbol=?',
+                    (rem_qty, rem_margin, iso_now(), account_row['id'], symbol),
+                )
+            else:
+                db.execute('DELETE FROM futures_positions WHERE account_id=? AND symbol=?', (account_row['id'], symbol))
             oid = 'ford_' + uuid.uuid4().hex
             db.execute(
                 'INSERT INTO futures_orders VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (oid, tenant, account_row['id'], client_oid, symbol, close_side, pos['side'], 1, qty, fill_price, pos['leverage'], round(fee, 4), round(pnl, 4), mode, reason, ex_oid, iso_now()),
             )
-            self._event(db, account_row['id'], 'filled', reason, {'symbol': symbol, 'action': 'CLOSE', 'side': pos['side'], 'quantity': qty, 'price': fill_price, 'realizedPnl': round(pnl - fee, 2)})
+            self._event(db, account_row['id'], 'filled', reason, {'symbol': symbol, 'action': action, 'side': pos['side'], 'quantity': qty, 'price': fill_price, 'realizedPnl': round(pnl - fee, 2)})
             return {'orderId': oid, 'clientOrderId': client_oid, 'price': fill_price, 'quantity': qty, 'realizedPnl': round(pnl - fee, 2)}
 
         target_side = 'LONG' if action in ('OPEN_LONG', 'ADD_LONG') else 'SHORT'
         order_side = 'BUY' if target_side == 'LONG' else 'SELL'
-        # If holding opposite side, close opposite first
         if pos and pos['quantity'] > 0 and pos['side'] != target_side:
             self.execute_order(db, tenant, account_row, symbol, 'CLOSE', reason=f'反手前平掉原 {pos["side"]} 仓位', confirm=confirm)
             account_row = db.execute('SELECT * FROM futures_accounts WHERE id=?', (account_row['id'],)).fetchone()
             pos = None
 
         snap = self._account_snapshot(db, account_row, live_map=live_map)
-        budget_margin = float(margin_usdt) if margin_usdt else (snap['equity'] * float(cfg['marginPct']) / 100.0)
+        streak_mult = float((snap.get('analytics') or {}).get('sizing', {}).get('multiplier', 1.0))
+        budget_margin = float(margin_usdt) if margin_usdt else (snap['equity'] * float(cfg['marginPct']) / 100.0 * streak_mult)
         max_avail = snap['availableBalance'] - snap['equity'] * float(cfg['reservePct']) / 100.0
         alloc_margin = min(budget_margin, max_avail)
         if alloc_margin < 5.0:
@@ -541,7 +665,7 @@ class FuturesService:
             )
         else:
             db.execute(
-                'INSERT INTO futures_positions VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                'INSERT INTO futures_positions(account_id,symbol,side,quantity,entry_price,leverage,margin,peak_price,pyramid_count,opened_at,updated_at,scale_out_stage) VALUES(?,?,?,?,?,?,?,?,?,?,?,0)',
                 (account_row['id'], symbol, target_side, qty, fill_price, lev, round(actual_margin, 4), fill_price, 0, iso_now(), iso_now()),
             )
 
@@ -555,19 +679,84 @@ class FuturesService:
 
     def market_radar(self, interval='15m'):
         live_map = self.client.public_market_map()
-        radar = []
-        for sym in FUTURES_UNIVERSE:
+        ai_svc = getattr(self.server, 'ai', None)
+        use_ai = bool(ai_svc and getattr(ai_svc, 'auto_start', False))
+
+        def _eval_one(sym):
             tk = live_map.get(sym) or {'symbol': sym, 'name': FUTURES_UNIVERSE[sym]['name'], 'price': 0.0, 'markPrice': 0.0, 'changePct': 0.0, 'fundingRate': 0.0}
             try:
                 bars = self.client.klines(sym, interval=interval, limit=80)
-                sig = evaluate_futures_bars(sym, bars, funding_rate=tk.get('fundingRate', 0.0))
+                flow = self.client.institutional_flow(sym, period=interval)
+                ai_pred = None
+                if use_ai and len(bars) >= 35:
+                    try:
+                        ai_pred = ai_svc.predict('US', sym, bars, horizon=5, use_kronos=True, cache_ttl=90)
+                    except Exception:
+                        ai_pred = None
+                sig = evaluate_futures_bars(sym, bars, funding_rate=tk.get('fundingRate', 0.0), flow=flow, ai_pred=ai_pred)
             except Exception:
-                sig = {'direction': 'NEUTRAL', 'score': 50.0, 'atrPct': 0.015, 'stopDistPct': 0.02, 'pyramidTriggerPct': 0.022, 'reason': '行情拉取受限'}
-            radar.append({**tk, 'signal': sig})
+                sig = {'direction': 'NEUTRAL', 'score': 50.0, 'atrPct': 0.015, 'stopDistPct': 0.02, 'pyramidTriggerPct': 0.022, 'flow': {}, 'reason': '行情拉取受限'}
+            return {**tk, 'signal': sig}
+
+        radar = list(self._radar_pool.map(_eval_one, list(FUTURES_UNIVERSE.keys())))
         radar.sort(key=lambda x: (1 if x['signal']['direction'] != 'NEUTRAL' else 0, x['signal']['score']), reverse=True)
         return radar
 
+    def evaluate_conditionals(self, account_id):
+        with self.store.db() as db:
+            open_rows = db.execute("SELECT * FROM futures_conditional_orders WHERE account_id=? AND status='open' ORDER BY created_at ASC", (account_id,)).fetchall()
+            if not open_rows:
+                return 0
+            acc_row = db.execute('SELECT * FROM futures_accounts WHERE id=?', (account_id,)).fetchone()
+            if not acc_row:
+                return 0
+            tenant = acc_row['tenant_id']
+        try:
+            live_map = self.client.public_market_map(cache_ttl=2.0)
+        except Exception:
+            return 0
+        triggered_n = 0
+        with self.store.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            for c in open_rows:
+                st = db.execute('SELECT status FROM futures_conditional_orders WHERE id=?', (c['id'],)).fetchone()
+                if not st or st['status'] != 'open':
+                    continue
+                tk = live_map.get(c['symbol'])
+                if not tk or tk['markPrice'] <= 0:
+                    continue
+                mk = float(tk['markPrice'])
+                tp = float(c['trigger_price'])
+                ot = c['order_type']
+                hit = (
+                    (ot in ('limit_long', 'breakout_short', 'close_sl_long', 'close_tp_short') and mk <= tp)
+                    or (ot in ('breakout_long', 'limit_short', 'close_tp_long', 'close_sl_short') and mk >= tp)
+                )
+                if not hit:
+                    continue
+                fresh_acc = db.execute('SELECT * FROM futures_accounts WHERE id=?', (account_id,)).fetchone()
+                confirm_tok = 'CONFIRM' if fresh_acc['mode'] == 'mainnet' else None
+                try:
+                    self.execute_order(
+                        db, tenant, fresh_acc, c['symbol'], c['action'],
+                        margin_usdt=c['margin_usdt'], leverage=c['leverage'],
+                        reason=f'🎯 合约条件单触发 ({ot} @ {mk} 触及 {tp})',
+                        confirm=confirm_tok,
+                    )
+                    stamp_iso = iso_now()
+                    db.execute("UPDATE futures_conditional_orders SET status='triggered',updated_at=? WHERE id=?", (stamp_iso, c['id']))
+                    if c['oco_group']:
+                        db.execute("UPDATE futures_conditional_orders SET status='cancelled_oco',updated_at=? WHERE account_id=? AND oco_group=? AND id<>? AND status='open'", (stamp_iso, account_id, c['oco_group'], c['id']))
+                    triggered_n += 1
+                except Exception:
+                    continue
+        return triggered_n
+
     def cycle_account(self, account_id, force=False):
+        try:
+            self.evaluate_conditionals(account_id)
+        except Exception:
+            pass
         with self.store.db() as db:
             row = db.execute('SELECT * FROM futures_accounts WHERE id=?', (account_id,)).fetchone()
             if not row or not row['autopilot_enabled']:
@@ -599,7 +788,6 @@ class FuturesService:
             day_eq = float(row['day_equity']) if row['day'] == today and row['day_equity'] else equity
             db.execute('UPDATE futures_accounts SET high_water=?,day=?,day_equity=? WHERE id=?', (high, today, day_eq, account_id))
 
-            # Account-level circuit breaker
             if (high > 0 and (1.0 - equity / high) >= float(cfg['maxDrawdownPct']) / 100.0) or (day_eq > 0 and (1.0 - equity / day_eq) >= float(cfg['dailyLossPct']) / 100.0):
                 db.execute("UPDATE futures_accounts SET autopilot_enabled=0,status='risk_paused' WHERE id=?", (account_id,))
                 self._event(db, account_id, 'risk', '合约账户触及回撤/日亏熔断线，已暂停自动开仓', {'equity': equity, 'highWater': high})
@@ -610,7 +798,7 @@ class FuturesService:
             actions_done = 0
             closed_this_cycle = set()
 
-            # 1. Cold-Blooded Defense & Floating-Profit Pyramiding on existing positions
+            # 1. Cold-Blooded Defense, Partial Scale-Out & Floating-Profit Pyramiding
             for pos in list(snap['positions']):
                 sym = pos['symbol']
                 mk = pos['markPrice']
@@ -624,14 +812,14 @@ class FuturesService:
                 peak_move = (peak / pos['entry_price'] - 1.0) if is_long else (pos['entry_price'] / peak - 1.0)
                 pullback = (peak - mk) / peak if is_long else (mk - peak) / peak
                 roe_pct = pos['roePct']
+                scale_stage = int(pos.get('scale_out_stage') or 0)
 
                 hard_stop_move = float(cfg['atrStopMult']) * atr
                 trail_stop_move = float(cfg['trailingMult']) * atr
                 if peak_move >= 3.0 * atr:
-                    trail_stop_move = min(trail_stop_move, 1.2 * atr)  # Ratchet tight on huge winners
+                    trail_stop_move = min(trail_stop_move, 1.2 * atr)
 
                 close_reason = None
-                # Liquidation emergency check (for paper mode realism)
                 if (is_long and mk <= pos['liquidationPrice']) or ((not is_long) and mk >= pos['liquidationPrice']):
                     close_reason = f'⚠️ 触及强平价格线 ({pos["liquidationPrice"]}) 强制减仓平仓'
                 elif roe_pct <= -float(cfg['stopLossRoePct']):
@@ -640,6 +828,8 @@ class FuturesService:
                     close_reason = f'ATR 破位冷血砍仓（反向波动 {move_from_entry*100:+.2f}% 超过 {cfg["atrStopMult"]}x ATR）'
                 elif peak_move >= 1.4 * atr and pullback >= trail_stop_move:
                     close_reason = f'棘轮移动止盈锁利（峰值顺势 +{peak_move*100:.2f}%，回撤 {pullback*100:.2f}% 离场）'
+                elif scale_stage >= 1 and move_from_entry <= 0.0025:
+                    close_reason = '半仓止盈后底仓零风险护盾离场（守住保底利润）'
                 elif peak_move >= 1.3 * atr and move_from_entry <= 0.0015:
                     close_reason = f'浮盈保本护盾离场（曾顺势 +{peak_move*100:.2f}%，回撤至成本线绝不转亏）'
                 elif sig.get('direction') and sig['direction'] not in ('NEUTRAL', pos['side']) and float(sig.get('score', 50)) >= float(cfg['entryScore']):
@@ -652,7 +842,21 @@ class FuturesService:
                     actions_done += 1
                     continue
 
-                # Floating-profit Pyramiding (顺势滚仓加码)
+                # Partial Scale-Out at +2.2x ATR (after optional pyramid at +1.5x ATR)
+                if cfg.get('scaleOutEnabled', True) and scale_stage == 0 and move_from_entry >= max(0.022, 2.2 * atr):
+                    row_fresh = db.execute('SELECT * FROM futures_accounts WHERE id=?', (account_id,)).fetchone()
+                    try:
+                        self.execute_order(
+                            db, tenant, row_fresh, sym, 'REDUCE_HALF',
+                            reason=f'💰 阶梯分批止盈：ROE {roe_pct:+.1f}% 达首目标，先平 50% 仓位落袋锁利，留半仓零风险博大波段',
+                            confirm=confirm_tok,
+                        )
+                        actions_done += 1
+                        continue
+                    except Exception:
+                        pass
+
+                # Floating-profit Pyramiding at +1.5x ATR
                 if cfg.get('pyramidEnabled') and pos['pyramid_count'] < 1 and move_from_entry >= max(0.012, 1.5 * atr):
                     if sig.get('direction') == pos['side'] and float(sig.get('score', 0)) >= float(cfg['entryScore']):
                         row_fresh = db.execute('SELECT * FROM futures_accounts WHERE id=?', (account_id,)).fetchone()
@@ -669,8 +873,9 @@ class FuturesService:
                         except Exception:
                             pass
 
-            # 2. Concentrated Heavy Offense on Top Signals
+            # 2. Concentrated Heavy Offense on Top Signals (with Anti-Martingale streak sizing)
             held_syms = {r['symbol'] for r in db.execute('SELECT symbol FROM futures_positions WHERE account_id=? AND quantity>0', (account_id,))}
+            sizing_lbl = snap['analytics']['sizing']['label']
             for item in radar:
                 if len(held_syms) >= int(cfg['maxPositions']):
                     break
@@ -689,7 +894,7 @@ class FuturesService:
                     self.execute_order(
                         db, tenant, row_fresh, sym, act,
                         leverage=row_fresh['leverage'],
-                        reason=f'⚡ 全攻全守重拳开{"多" if d=="LONG" else "空"}（{sig["score"]:.1f} 分 · {sig["reason"]}）',
+                        reason=f'⚡ 全攻全守重拳开{"多" if d=="LONG" else "空"}（{sig["score"]:.1f} 分 · {sizing_lbl} · {sig["reason"]}）',
                         confirm=confirm_tok,
                     )
                     held_syms.add(sym)
@@ -787,7 +992,6 @@ class FuturesService:
                     cred_row, cred_cfg = self._credential(db, tenant, cred_id)
                     if cred_row['mode'] != mode:
                         raise self.error(400, f'所选密钥环境 ({cred_row["mode"]}) 与账户模式 ({mode}) 不匹配')
-                    # Sync real USDT balance on creation if reachable
                     try:
                         bals = self.client.signed_request('GET', '/fapi/v2/balance', {}, cred_cfg['apiKey'], cred_cfg['secretKey'], testnet=(mode == 'testnet'))
                         usdt_row = next((b for b in bals if b.get('asset') == 'USDT'), None)
@@ -816,12 +1020,66 @@ class FuturesService:
             row = self._owned_account(db, tenant, m_acc[4])
             symbol = str(body.get('symbol') or '').upper()
             action = str(body.get('action') or '').upper()
-            if action not in ('OPEN_LONG', 'OPEN_SHORT', 'ADD_LONG', 'ADD_SHORT', 'CLOSE'):
-                raise self.error(400, '交易动作必须为 OPEN_LONG、OPEN_SHORT、ADD_LONG、ADD_SHORT 或 CLOSE')
+            if action not in ('OPEN_LONG', 'OPEN_SHORT', 'ADD_LONG', 'ADD_SHORT', 'REDUCE_HALF', 'CLOSE'):
+                raise self.error(400, '交易动作必须为 OPEN_LONG、OPEN_SHORT、ADD_LONG、ADD_SHORT、REDUCE_HALF 或 CLOSE')
             margin_usdt = float(body['marginUsdt']) if body.get('marginUsdt') else None
             lev = int(body['leverage']) if body.get('leverage') else None
             res = self.execute_order(db, tenant, row, symbol, action, margin_usdt=margin_usdt, leverage=lev, reason=str(body.get('reason') or f'手动执行 {action}'), confirm=body.get('confirm'))
             return handler.response(201, res)
+
+        # /api/futures/accounts/<id>/flatten
+        if len(m_acc) == 6 and m_acc[:4] == ['', 'api', 'futures', 'accounts'] and m_acc[5] == 'flatten' and method == 'POST':
+            db.execute('BEGIN IMMEDIATE')
+            row = self._owned_account(db, tenant, m_acc[4])
+            if row['mode'] == 'mainnet' and body.get('confirm') != 'CONFIRM':
+                raise self.error(409, '实盘主网一键全平需输入 CONFIRM 确认')
+            stamp_iso = iso_now()
+            db.execute("UPDATE futures_accounts SET autopilot_enabled=0,status='stopped',updated_at=? WHERE id=?", (stamp_iso, row['id']))
+            cancelled = db.execute("UPDATE futures_conditional_orders SET status='cancelled',updated_at=? WHERE account_id=? AND status='open'", (stamp_iso, row['id'])).rowcount
+            closed = []
+            for p in db.execute('SELECT symbol FROM futures_positions WHERE account_id=? AND quantity>0', (row['id'],)).fetchall():
+                fresh_row = db.execute('SELECT * FROM futures_accounts WHERE id=?', (row['id'],)).fetchone()
+                r = self.execute_order(db, tenant, fresh_row, p['symbol'], 'CLOSE', reason='🚨 核按钮一键紧急全平避险', confirm=body.get('confirm'))
+                closed.append({'symbol': p['symbol'], **r})
+            self._event(db, row['id'], 'control', f'🚨 已执行一键紧急全平（停止滚仓、撤条件单 {cancelled} 笔、平仓 {len(closed)} 个品种）', {'closed': closed})
+            updated = db.execute('SELECT * FROM futures_accounts WHERE id=?', (row['id'],)).fetchone()
+            return handler.response(200, {'closed': closed, 'cancelledConditionals': cancelled, 'account': self._account_snapshot(db, updated)})
+
+        # /api/futures/accounts/<id>/conditional-orders
+        if len(m_acc) == 6 and m_acc[:4] == ['', 'api', 'futures', 'accounts'] and m_acc[5] == 'conditional-orders':
+            row = self._owned_account(db, tenant, m_acc[4])
+            if method == 'GET':
+                items = [dict(r) for r in db.execute('SELECT * FROM futures_conditional_orders WHERE account_id=? ORDER BY created_at DESC LIMIT 50', (row['id'],))]
+                return handler.response(200, {'orders': items})
+            if method == 'POST':
+                if row['mode'] == 'mainnet' and body.get('confirm') != 'CONFIRM':
+                    raise self.error(409, '实盘主网预埋条件单需输入 CONFIRM 确认')
+                sym = str(body.get('symbol') or '').upper()
+                if sym not in FUTURES_UNIVERSE:
+                    raise self.error(400, f'不支持的合约标的：{sym}')
+                otype = str(body.get('orderType') or '')
+                allowed = {'limit_long': 'OPEN_LONG', 'breakout_long': 'OPEN_LONG', 'limit_short': 'OPEN_SHORT', 'breakout_short': 'OPEN_SHORT', 'close_tp_long': 'CLOSE', 'close_sl_long': 'CLOSE', 'close_tp_short': 'CLOSE', 'close_sl_short': 'CLOSE'}
+                if otype not in allowed:
+                    raise self.error(400, '不支持的合约条件单类型')
+                trig = float(body.get('triggerPrice') or 0.0)
+                if not math.isfinite(trig) or trig <= 0:
+                    raise self.error(400, '请填写大于 0 的触发价格')
+                margin_u = float(body['marginUsdt']) if body.get('marginUsdt') else None
+                lev = int(body['leverage']) if body.get('leverage') else int(row['leverage'])
+                cid = 'fcond_' + uuid.uuid4().hex
+                stamp_iso = iso_now()
+                db.execute(
+                    'INSERT INTO futures_conditional_orders VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                    (cid, tenant, row['id'], sym, otype, allowed[otype], trig, margin_u, lev, None, 'open', str(body.get('note') or '')[:120], stamp_iso, stamp_iso),
+                )
+                self.wakeup.set()
+                return handler.response(201, {'id': cid})
+
+        # /api/futures/accounts/<id>/conditional-orders/<cid>/cancel
+        if len(m_acc) == 8 and m_acc[:4] == ['', 'api', 'futures', 'accounts'] and m_acc[5] == 'conditional-orders' and m_acc[7] == 'cancel' and method == 'POST':
+            row = self._owned_account(db, tenant, m_acc[4])
+            db.execute("UPDATE futures_conditional_orders SET status='cancelled',updated_at=? WHERE id=? AND account_id=? AND status='open'", (iso_now(), m_acc[6], row['id']))
+            return handler.response(200, {'ok': True})
 
         # /api/futures/accounts/<id>/autopilot
         if len(m_acc) == 6 and m_acc[:4] == ['', 'api', 'futures', 'accounts'] and m_acc[5] == 'autopilot' and method == 'POST':
@@ -838,6 +1096,7 @@ class FuturesService:
                     raise self.error(400, f'合约风控参数超出范围：{k} ({lo}~{hi})')
                 merged[k] = int(v) if k in ('maxPositions', 'intervalSeconds') else v
             merged['pyramidEnabled'] = bool(merged.get('pyramidEnabled', True))
+            merged['scaleOutEnabled'] = bool(merged.get('scaleOutEnabled', True))
             merged['allowShort'] = bool(merged.get('allowShort', True))
             if merged.get('interval') not in ('5m', '15m', '1h', '4h'):
                 merged['interval'] = '15m'
@@ -865,8 +1124,17 @@ class FuturesService:
                     break
                 try:
                     with self.store.db() as db:
-                        ids = [r[0] for r in db.execute('SELECT id FROM futures_accounts WHERE autopilot_enabled=1').fetchall()]
-                    for aid in ids:
+                        auto_ids = [r[0] for r in db.execute('SELECT id FROM futures_accounts WHERE autopilot_enabled=1').fetchall()]
+                        cond_ids = [r[0] for r in db.execute("SELECT DISTINCT account_id FROM futures_conditional_orders WHERE status='open'").fetchall()]
+                    for cid_acc in cond_ids:
+                        if stop_event.is_set():
+                            break
+                        if cid_acc not in auto_ids:
+                            try:
+                                self.evaluate_conditionals(cid_acc)
+                            except Exception:
+                                pass
+                    for aid in auto_ids:
                         if stop_event.is_set():
                             break
                         try:

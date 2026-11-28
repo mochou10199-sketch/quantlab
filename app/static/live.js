@@ -23,12 +23,12 @@ async function liveEnginePage() {
   const token = state.pageToken;
   $('#content').innerHTML =
     heading(
-      'ALL-OFFENSE · ALL-DEFENSE LIVE ENGINE',
+      'ALL-OFFENSE · ALL-DEFENSE PRO EXECUTION SUITE',
       '⚡ 合约与实盘狂暴引擎',
-      '全攻全守体系：进攻期集中重仓突破 + 浮盈顺势金字塔滚仓；防守期触及 ATR / 均线破位 / 6% 保证金红线立即冷血斩仓绝不扛单。所有 API 密钥均经 SQLCipher 加密存储并脱敏展示。'
+      '全攻全守顶配体系：大户多空比 & 主动吃单流 & Kronos 大模型共振点火 · 阶梯半仓止盈 + 浮盈滚仓 · 反马丁顺风加码/连亏缩仓 · 智能条件挂单狙击 · 一键核按钮避险。'
     ) +
     `<div class="tabs" style="margin-bottom:16px">
-      <button type="button" data-live-tab="futures" class="${liveEngineState.tab === 'futures' ? 'selected' : ''}">🔥 币安 U 本位永续合约（7×24h 双向多空滚仓）</button>
+      <button type="button" data-live-tab="futures" class="${liveEngineState.tab === 'futures' ? 'selected' : ''}">🔥 币安 U 本位永续合约（7×24h 庄家订单流 · 多空滚仓）</button>
       <button type="button" data-live-tab="qmt" class="${liveEngineState.tab === 'qmt' ? 'selected' : ''}">🇨🇳 A 股迅投 MiniQMT 实盘与自动跟单网关</button>
     </div>
     <div id="live-engine-body"><div class="loading">正在连接实时引擎…</div></div>`;
@@ -69,18 +69,23 @@ async function renderFuturesTab(token) {
 
   const acc = liveEngineState.fAccounts.find(a => a.id === liveEngineState.selectedAccountId) || null;
   const isMainnet = acc?.mode === 'mainnet';
+  const ana = acc?.analytics || {};
+  const sz = ana.sizing || { multiplier: 1.0, label: '标准火力 1.00x', regime: 'normal' };
   const modeBadge = m => m === 'mainnet' ? '<span class="badge failed">实盘 MAINNET</span>' : (m === 'testnet' ? '<span class="badge waiting_confirmation">币安 TESTNET</span>' : '<span class="badge confirmed">本机零门槛仿真</span>');
 
   host.innerHTML = `
     <div class="notice warn">
-      <strong>高杠杆衍生品风险提示</strong>：永续合约支持 1x–50x 杠杆与双向做多/做空，高收益伴随强平风险。建议先在「本机零门槛仿真」或「币安 Testnet」验证参数；实盘主网（Mainnet）每次开仓或启动自动滚仓均强制要求输入 <code>CONFIRM</code> 二次确认。
+      <strong>高杠杆衍生品风险提示</strong>：永续合约支持 1x–50x 杠杆与双向做多/做空，高收益伴随强平风险。建议先在「本机零门槛仿真」或「币安 Testnet」验证参数；实盘主网（Mainnet）每次开仓、全平或启动自动滚仓均强制要求输入 <code>CONFIRM</code> 二次确认。
     </div>
 
     <div class="grid">
       <section class="panel">
         <div class="panel-head">
           <h2>1. 合约交易账户</h2>
-          ${acc ? modeBadge(acc.mode) : ''}
+          <div class="toolbar" style="margin:0">
+            ${acc ? modeBadge(acc.mode) : ''}
+            ${acc ? `<button type="button" class="btn-nuclear" id="f-panic-flatten" title="停止7x24h滚仓、撤销全部条件挂单并市价全平所有仓位">🚨 一键核按钮全平</button>` : ''}
+          </div>
         </div>
         ${liveEngineState.fAccounts.length ? `
           <div class="field">
@@ -156,7 +161,7 @@ async function renderFuturesTab(token) {
         ${stat('账户动态总权益', money(acc.equity) + ' USDT', (acc.totalReturnPct >= 0 ? '+' : '') + acc.totalReturnPct.toFixed(2) + '% 累计收益率', acc.totalReturnPct >= 0 ? 'green' : 'red')}
         ${stat('钱包余额 / 可用保证金', money(acc.wallet_balance) + ' / ' + money(acc.availableBalance), '已用保证金 ' + money(acc.usedMargin) + ' USDT')}
         ${stat('未实现浮动盈亏', (acc.unrealizedPnl >= 0 ? '+' : '') + money(acc.unrealizedPnl) + ' USDT', acc.positions.length + ' 个活跃合约仓位 · ' + acc.leverage + 'x 杠杆', acc.unrealizedPnl >= 0 ? 'green' : 'red')}
-        ${stat('7×24h 自动滚仓引擎', acc.autopilotEnabled ? '运行中 ⚡' : (acc.status === 'risk_paused' ? '熔断暂停' : '已停止'), '单笔止损红线 -' + acc.config.stopLossRoePct + '% ROE')}
+        ${stat('反马丁火力 & 盈亏比', escape(sz.label), '盈亏比 ' + (ana.profitFactor == null ? '—' : ana.profitFactor) + ' · 多头胜率 ' + (ana.longWinRate == null ? '—' : (ana.longWinRate * 100).toFixed(0) + '%') + ' / 空头胜率 ' + (ana.shortWinRate == null ? '—' : (ana.shortWinRate * 100).toFixed(0) + '%'))}
       </div>
 
       <section class="panel">
@@ -173,18 +178,22 @@ async function renderFuturesTab(token) {
             </div>
             ${field('fa-leverage', '账户杠杆倍数（x）', acc.leverage, 'number', 'min="1" max="50" step="1" required')}
             ${field('fa-entryScore', '点火信号最低分（52-92）', acc.config.entryScore, 'number', 'min="52" max="92" step="0.5" required')}
-            ${field('fa-marginPct', '单仓保证金占比（%）', acc.config.marginPct, 'number', 'min="5" max="60" step="1" required')}
+            ${field('fa-marginPct', '基准单仓保证金占比（%）', acc.config.marginPct, 'number', 'min="5" max="60" step="1" required')}
             ${field('fa-maxPositions', '最多同时持仓品种数', acc.config.maxPositions, 'number', 'min="1" max="6" step="1" required')}
             ${field('fa-stopLossRoePct', '单笔冷血止损红线（ROE %）', acc.config.stopLossRoePct, 'number', 'min="2" max="25" step="0.5" required')}
             ${field('fa-atrStopMult', 'ATR 破位斩仓倍数', acc.config.atrStopMult, 'number', 'min="0.8" max="4" step="0.1" required')}
             ${field('fa-maxDrawdownPct', '账户总回撤熔断线（%）', acc.config.maxDrawdownPct, 'number', 'min="5" max="50" step="1" required')}
+            <div class="field"><label for="fa-scaleout">阶梯分批止盈（首目标锁半仓）</label>
+              <select id="fa-scaleout"><option value="1" ${acc.config.scaleOutEnabled !== false ? 'selected' : ''}>开启（涨超 2.2x ATR 先平 50% 锁利，留底仓零风险）</option><option value="0" ${acc.config.scaleOutEnabled === false ? 'selected' : ''}>关闭（全仓进出）</option></select>
+              <small class="mode-inline-note">解决坐过山车与过早下车矛盾：先落袋一半利润，剩余半仓保本博翻倍行情。</small>
+            </div>
             <div class="field"><label for="fa-pyramid">浮盈顺势滚仓加码</label>
               <select id="fa-pyramid"><option value="1" ${acc.config.pyramidEnabled ? 'selected' : ''}>开启（浮盈达 1.5x ATR 自动顺势滚仓 1 次）</option><option value="0" ${!acc.config.pyramidEnabled ? 'selected' : ''}>关闭</option></select>
-              <small class="mode-inline-note">开启后仅在底仓脱离成本走出大趋势时用利润顺势加码 45%，并自动上移保本护盾，放大单波段暴利。</small>
+              <small class="mode-inline-note">仅在底仓脱离成本走出强趋势时用利润顺势加码 45%，自动上移保本护盾。</small>
             </div>
             <div class="field"><label for="fa-short">双向多空权限</label>
               <select id="fa-short"><option value="1" ${acc.config.allowShort ? 'selected' : ''}>多空全开（暴涨做多 + 暴跌做空）</option><option value="0" ${!acc.config.allowShort ? 'selected' : ''}>仅做多</option></select>
-              <small class="mode-inline-note">多空全开可在币圈瀑布暴跌行情中自动反手做空获利；若处于强牛单边市怕空头反抽可切为仅做多。</small>
+              <small class="mode-inline-note">多空全开可在瀑布暴跌行情中自动反手做空获利；强牛单边市可切为仅做多。</small>
             </div>
             ${isMainnet ? field('fa-confirm', '实盘解锁口令（输入 CONFIRM）', '', 'text', 'placeholder="实盘开启必须填 CONFIRM"') : ''}
           </div>
@@ -197,54 +206,93 @@ async function renderFuturesTab(token) {
         </form>
       </section>
 
-      <section class="panel">
-        <div class="panel-head"><h2>当前合约持仓（${acc.positions.length}）</h2>${isMainnet ? field('f-manual-confirm', '实盘操作口令', '', 'text', 'placeholder="输入 CONFIRM 后点击平仓/下单"') : ''}</div>
-        ${acc.positions.length ? `
-          <div class="table-scroll">
-            <table>
-              <thead><tr><th>合约标的</th><th>方向 / 杠杆</th><th>数量 / 保证金</th><th>开仓均价</th><th>最新标记价</th><th>预估强平价</th><th>滚仓次数</th><th>浮动盈亏 (ROE)</th><th>操作</th></tr></thead>
-              <tbody>
-                ${acc.positions.map(p => `<tr>
-                  <td><strong>${escape(p.symbol)}</strong><div class="mini-label">${escape(p.name)}</div></td>
-                  <td><span class="badge ${p.side === 'LONG' ? 'confirmed' : 'failed'}">${p.side === 'LONG' ? '做多 LONG' : '做空 SHORT'} · ${p.leverage}x</span></td>
-                  <td>${p.quantity}<div class="mini-label">保证金 ${money(p.margin)}U</div></td>
-                  <td>${p.entry_price}</td>
-                  <td>${p.markPrice}</td>
-                  <td class="red">${p.liquidationPrice}</td>
-                  <td>${p.pyramid_count} 次</td>
-                  <td class="${p.unrealizedPnl >= 0 ? 'green' : 'red'}"><strong>${p.unrealizedPnl >= 0 ? '+' : ''}${money(p.unrealizedPnl)} U</strong><div class="mini-label">${p.roePct >= 0 ? '+' : ''}${p.roePct}% ROE</div></td>
-                  <td><button type="button" data-f-close="${escape(p.symbol)}">市价冷血全平</button></td>
-                </tr>`).join('')}
-              </tbody>
-            </table>
-          </div>
-        ` : empty('当前暂无合约持仓。可在下方实时雷达一键重拳做多/做空，或开启上方 7×24h 自动滚仓引擎。')}
-      </section>
+      <div class="grid">
+        <section class="panel">
+          <div class="panel-head"><h2>当前合约持仓（${acc.positions.length}）</h2>${isMainnet ? field('f-manual-confirm', '实盘操作口令', '', 'text', 'placeholder="输入 CONFIRM 后点击平仓/下单"') : ''}</div>
+          ${acc.positions.length ? `
+            <div class="table-scroll">
+              <table>
+                <thead><tr><th>合约标的</th><th>方向 / 杠杆</th><th>数量 / 保证金</th><th>均价 / 标记价</th><th>强平价</th><th>状态</th><th>浮动盈亏 (ROE)</th><th>操作</th></tr></thead>
+                <tbody>
+                  ${acc.positions.map(p => `<tr>
+                    <td><strong>${escape(p.symbol)}</strong><div class="mini-label">${escape(p.name)}</div></td>
+                    <td><span class="badge ${p.side === 'LONG' ? 'confirmed' : 'failed'}">${p.side === 'LONG' ? '做多' : '做空'} ${p.leverage}x</span></td>
+                    <td>${p.quantity}<div class="mini-label">${money(p.margin)}U</div></td>
+                    <td>${p.entry_price}<div class="mini-label">现 ${p.markPrice}</div></td>
+                    <td class="red">${p.liquidationPrice}</td>
+                    <td><div class="mini-label">滚仓 ${p.pyramid_count}次<br>${p.scale_out_stage ? '已锁半仓✓' : '满编持仓'}</div></td>
+                    <td class="${p.unrealizedPnl >= 0 ? 'green' : 'red'}"><strong>${p.unrealizedPnl >= 0 ? '+' : ''}${money(p.unrealizedPnl)} U</strong><div class="mini-label">${p.roePct >= 0 ? '+' : ''}${p.roePct}% ROE</div></td>
+                    <td>
+                      <button type="button" data-f-half="${escape(p.symbol)}">减半锁利</button>
+                      <button type="button" data-f-close="${escape(p.symbol)}">全平</button>
+                    </td>
+                  </tr>`).join('')}
+                </tbody>
+              </table>
+            </div>
+          ` : empty('当前暂无合约持仓。可在下方庄家订单流雷达一键开多/开空，或预埋条件挂单。')}
+        </section>
+
+        <section class="panel">
+          <div class="panel-head"><h2>🎯 合约条件预埋挂单狙击</h2><span class="pill">7×24h 秒级触发</span></div>
+          <form id="f-cond-form">
+            <div class="form-grid">
+              <div class="field"><label for="fco-sym">合约品种</label>
+                <select id="fco-sym">${liveEngineState.radar.map(r => `<option value="${escape(r.symbol)}">${escape(r.symbol)} (现价 ${r.markPrice})</option>`).join('')}</select>
+              </div>
+              <div class="field"><label for="fco-type">触发条件类型</label>
+                <select id="fco-type">
+                  <option value="breakout_long">向上突破追多 (Mark ≥ 触发价)</option>
+                  <option value="limit_long">回踩支撑低吸做多 (Mark ≤ 触发价)</option>
+                  <option value="breakout_short">向下破位追空 (Mark ≤ 触发价)</option>
+                  <option value="limit_short">反弹压力位埋伏做空 (Mark ≥ 触发价)</option>
+                  <option value="close_tp_long">多单目标止盈平仓 (Mark ≥)</option>
+                  <option value="close_sl_long">多单破位止损平仓 (Mark ≤)</option>
+                </select>
+              </div>
+              ${field('fco-trig', '触发标记价格', liveEngineState.radar[0]?.markPrice || 60000, 'number', 'step="any" required')}
+              ${field('fco-margin', '开仓保证金 USDT（平仓单可留空）', 1000, 'number', 'min="10" step="10"')}
+            </div>
+            <div class="error" id="fco-err"></div>
+            <button type="submit">🎯 提交合约条件挂单</button>
+          </form>
+          ${(acc.conditionalOrders || []).length ? `
+            <div class="pro-cond-list">
+              ${acc.conditionalOrders.slice(0, 8).map(c => `<div class="pro-cond-item"><div><strong>${escape(c.symbol)}</strong> · ${escape(c.order_type)} @ <b>${c.trigger_price}</b><div class="mini-label">状态：${escape(c.status)}</div></div>${c.status === 'open' ? `<button type="button" data-fco-cancel="${escape(c.id)}">撤单</button>` : ''}</div>`).join('')}
+            </div>
+          ` : '<p class="footer-note">尚无预埋条件单。设好突破/回踩关键点位后无需熬夜盯盘。</p>'}
+        </section>
+      </div>
     ` : ''}
 
     <section class="panel">
       <div class="panel-head">
-        <h2>📡 币安永续合约实时多空点火雷达（${escape(liveEngineState.interval)}）</h2>
+        <h2>📡 币安永续合约 · 庄家订单流与 AI 多空点火雷达（${escape(liveEngineState.interval)}）</h2>
         <div class="toolbar" style="margin:0">
           <select id="f-radar-interval">
             ${['5m', '15m', '1h', '4h', '1d'].map(iv => `<option value="${iv}" ${liveEngineState.interval === iv ? 'selected' : ''}>${iv} 周期</option>`).join('')}
           </select>
-          <button type="button" id="f-radar-refresh">↻ 立即刷新盘口</button>
+          <button type="button" id="f-radar-refresh">↻ 立即刷新盘口与大户流向</button>
         </div>
       </div>
       <div class="table-scroll">
         <table>
-          <thead><tr><th>合约品种</th><th>标记价格</th><th>24h 涨跌</th><th>资金费率</th><th>多空信号 & 强度</th><th>14周期 ATR / 建议止损距</th><th>信号依据</th><th>闪电委托</th></tr></thead>
+          <thead><tr><th>合约品种</th><th>标记价格</th><th>24h 涨跌</th><th>资金费率</th><th>庄家订单流（大户比 / 吃单比 / OI异动）</th><th>多空信号 & 强度</th><th>ATR / 止损距</th><th>共振依据</th><th>闪电委托</th></tr></thead>
           <tbody>
             ${liveEngineState.radar.map(r => {
               const s = r.signal || {};
+              const fl = s.flow || {};
               const dirCls = s.direction === 'LONG' ? 'confirmed' : (s.direction === 'SHORT' ? 'failed' : 'pending');
-              const dirTxt = s.direction === 'LONG' ? '做多点火 LONG' : (s.direction === 'SHORT' ? '做空猎杀 SHORT' : '震荡观望');
+              const dirTxt = s.direction === 'LONG' ? '做多 LONG' : (s.direction === 'SHORT' ? '做空 SHORT' : '观望');
               return `<tr>
                 <td><strong>${escape(r.symbol)}</strong><div class="mini-label">${escape(r.name)}</div></td>
                 <td class="mono">${r.markPrice}</td>
                 <td class="${r.changePct >= 0 ? 'green' : 'red'}">${r.changePct >= 0 ? '+' : ''}${Number(r.changePct || 0).toFixed(2)}%</td>
                 <td>${(Number(r.fundingRate || 0) * 100).toFixed(4)}%</td>
+                <td>
+                  <span class="mono">大户 ${fl.topPositionRatio ?? '—'} · 吃单 <b class="${(fl.takerBuySellRatio || 1) >= 1.08 ? 'green' : ((fl.takerBuySellRatio || 1) <= 0.92 ? 'red' : '')}">${fl.takerBuySellRatio ?? '—'}</b></span>
+                  <div class="mini-label">OI 持仓变化 ${fl.oiChangePct == null ? '—' : ((fl.oiChangePct >= 0 ? '+' : '') + fl.oiChangePct + '%')}</div>
+                </td>
                 <td><span class="badge ${dirCls}">${dirTxt} · ${s.score ?? 50}</span></td>
                 <td>${((s.atrPct || 0) * 100).toFixed(2)}% / -${((s.stopDistPct || 0) * 100).toFixed(2)}%</td>
                 <td class="wrap">${escape(s.reason || '—')}</td>
@@ -264,7 +312,7 @@ async function renderFuturesTab(token) {
     ${acc ? `
       <div class="grid">
         <section class="panel">
-          <h2>最近合约成交流水</h2>
+          <h2>最近合约成交流水（累计净利 ${ana.realizedNetPnl >= 0 ? '+' : ''}${money(ana.realizedNetPnl || 0)} U · 手续费 ${money(ana.totalFees || 0)} U）</h2>
           ${acc.orders.length ? `<div class="table-scroll" style="max-height:280px"><table><thead><tr><th>时间</th><th>标的</th><th>动作</th><th>数量 @ 成交价</th><th>已实现盈亏</th><th>原因</th></tr></thead><tbody>${acc.orders.map(o => `<tr><td>${escape(new Date(o.created_at).toLocaleTimeString('zh-CN'))}</td><td><strong>${escape(o.symbol)}</strong></td><td>${escape(o.side)} (${escape(o.position_side)} ${o.leverage}x)</td><td>${o.quantity} @ ${o.price}</td><td class="${o.realized_pnl > 0 ? 'green' : (o.realized_pnl < 0 ? 'red' : '')}">${o.reduce_only ? ((o.realized_pnl >= 0 ? '+' : '') + money(o.realized_pnl - o.fee) + ' U') : '开/加仓'}</td><td class="wrap">${escape(o.reason)}</td></tr>`).join('')}</tbody></table></div>` : empty('暂无合约成交记录。')}
         </section>
         <section class="panel">
@@ -331,6 +379,20 @@ async function renderFuturesTab(token) {
   $('#f-radar-refresh').onclick = () => renderFuturesTab(token);
 
   if (acc) {
+    const confirmVal = () => $('#f-manual-confirm')?.value?.trim() || $('#fa-confirm')?.value?.trim() || undefined;
+    if ($('#f-panic-flatten')) {
+      $('#f-panic-flatten').onclick = async () => {
+        if (!confirm('确定触发「核按钮一键全平」？将立即停止 7×24h 自动滚仓、撤销全部未触发条件单，并市价全平所有持仓！')) return;
+        try {
+          const res = await api(`/api/futures/accounts/${acc.id}/flatten`, 'POST', { confirm: confirmVal() });
+          toast(`🚨 已紧急避险：平仓 ${res.closed.length} 个品种，撤单 ${res.cancelledConditionals} 笔`);
+          await renderFuturesTab(token);
+        } catch (err) {
+          toast(err.message);
+        }
+      };
+    }
+
     const collectAutoCfg = () => ({
       interval: $('#fa-interval').value,
       entryScore: Number($('#fa-entryScore').value),
@@ -339,6 +401,7 @@ async function renderFuturesTab(token) {
       stopLossRoePct: Number($('#fa-stopLossRoePct').value),
       atrStopMult: Number($('#fa-atrStopMult').value),
       maxDrawdownPct: Number($('#fa-maxDrawdownPct').value),
+      scaleOutEnabled: $('#fa-scaleout').value === '1',
       pyramidEnabled: $('#fa-pyramid').value === '1',
       allowShort: $('#fa-short').value === '1',
     });
@@ -348,7 +411,7 @@ async function renderFuturesTab(token) {
           enabled,
           leverage: Number($('#fa-leverage').value),
           config: collectAutoCfg(),
-          confirm: $('#fa-confirm')?.value?.trim() || undefined,
+          confirm: confirmVal(),
         });
         toast(enabled ? '⚡ 7×24h 全攻全守合约自动滚仓已启动！' : '已停止合约自动滚仓。');
         await renderFuturesTab(token);
@@ -360,6 +423,25 @@ async function renderFuturesTab(token) {
     $('#fa-start').onclick = () => sendAuto(true);
     $('#fa-stop').onclick = () => sendAuto(false);
 
+    document.querySelectorAll('[data-f-half]').forEach(btn => {
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try {
+          await api(`/api/futures/accounts/${acc.id}/order`, 'POST', {
+            symbol: btn.dataset.fHalf,
+            action: 'REDUCE_HALF',
+            reason: '手动阶梯减半仓锁利',
+            confirm: confirmVal(),
+          });
+          toast(`${btn.dataset.fHalf} 已减半仓锁定利润！`);
+          await renderFuturesTab(token);
+        } catch (err) {
+          toast(err.message);
+          btn.disabled = false;
+        }
+      };
+    });
+
     document.querySelectorAll('[data-f-close]').forEach(btn => {
       btn.onclick = async () => {
         btn.disabled = true;
@@ -368,7 +450,7 @@ async function renderFuturesTab(token) {
             symbol: btn.dataset.fClose,
             action: 'CLOSE',
             reason: '手动冷血市价全平',
-            confirm: $('#f-manual-confirm')?.value?.trim() || $('#fa-confirm')?.value?.trim() || undefined,
+            confirm: confirmVal(),
           });
           toast(`${btn.dataset.fClose} 已市价全平！`);
           await renderFuturesTab(token);
@@ -387,9 +469,41 @@ async function renderFuturesTab(token) {
             symbol: btn.dataset.fTrade,
             action: btn.dataset.fAct,
             reason: `雷达闪电${btn.dataset.fAct === 'OPEN_LONG' ? '开多' : '开空'}`,
-            confirm: $('#f-manual-confirm')?.value?.trim() || $('#fa-confirm')?.value?.trim() || undefined,
+            confirm: confirmVal(),
           });
           toast(`${btn.dataset.fTrade} 闪电委托已成交！`);
+          await renderFuturesTab(token);
+        } catch (err) {
+          toast(err.message);
+          btn.disabled = false;
+        }
+      };
+    });
+
+    $('#f-cond-form').onsubmit = async e => {
+      e.preventDefault();
+      try {
+        await api(`/api/futures/accounts/${acc.id}/conditional-orders`, 'POST', {
+          symbol: $('#fco-sym').value,
+          orderType: $('#fco-type').value,
+          triggerPrice: Number($('#fco-trig').value),
+          marginUsdt: $('#fco-margin').value ? Number($('#fco-margin').value) : undefined,
+          leverage: acc.leverage,
+          confirm: confirmVal(),
+        });
+        toast('🎯 合约条件预埋单已开启 7×24h 盯盘！');
+        await renderFuturesTab(token);
+      } catch (err) {
+        $('#fco-err').textContent = err.message;
+      }
+    };
+
+    document.querySelectorAll('[data-fco-cancel]').forEach(btn => {
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try {
+          await api(`/api/futures/accounts/${acc.id}/conditional-orders/${btn.dataset.fcoCancel}/cancel`, 'POST', {});
+          toast('条件挂单已撤销');
           await renderFuturesTab(token);
         } catch (err) {
           toast(err.message);

@@ -418,6 +418,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.response(200, {'ok': True})
             if '/autopilot' in path and path.startswith('/api/paper/'):
                 return self.server.autopilot.api(self,db,user,path,body)
+            if path.startswith('/api/paper/accounts/') and any(seg in path for seg in ('/conditional-orders', '/flatten', '/analytics')):
+                return self.server.autopilot.pro_api(self, db, user, path, body)
             if path == '/api/performance' and self.command == 'GET':
                 return self.response(200, self.server.timings.summary(user['tenant_id']))
             if path.startswith('/api/live/'):

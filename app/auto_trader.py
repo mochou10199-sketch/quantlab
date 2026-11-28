@@ -9,6 +9,7 @@ import uuid
 from datetime import datetime,timezone
 from potential import directional_outlook
 from public_data import iso_now
+from trade_analytics import analyze_paper_orders
 import trading_rules as trading
 
 DEFAULTS=dict(buyScore=65,maxPositionPct=20,reservePct=20,maxPositions=5,stopLossPct=8,takeProfitPct=20,trailingPct=10,maxDrawdownPct=15,dailyLossPct=5,maxDailyTrades=8,intervalSeconds=60,feeBps=3,slippageBps=5,aiMode='potential',aiBuyScore=55,aiSellScore=45)
@@ -406,7 +407,146 @@ class AutoTrader:
                 for s in self.candidates(db,account['tenant_id'],account['currency'],cfg['buyScore'],ai_mode=cfg.get('aiMode','potential')):values[(s['market'],s['symbol'])]=s
                 for row in db.execute('SELECT s.* FROM paper_positions p JOIN market_stocks s ON p.symbol=s.market||\':\'||s.symbol WHERE p.account_id=? AND p.quantity>0',(account['id'],)):
                     s=dict(row);values[(s['market'],s['symbol'])]=s
+            for row in db.execute("SELECT DISTINCT s.* FROM paper_conditional_orders c JOIN market_stocks s ON s.market=c.market AND s.symbol=c.symbol WHERE c.status='open'"):
+                s=dict(row);values[(s['market'],s['symbol'])]=s
         return list(values.values())
+
+    def pro_api(self,handler,db,user,path,body):
+        tenant=user['tenant_id'];method=handler.command
+        m_anal=re.fullmatch(r'/api/paper/accounts/([^/]+)/analytics',path)
+        if m_anal and method=='GET':
+            acc=db.execute('SELECT * FROM paper_accounts WHERE id=? AND tenant_id=?',(m_anal[1],tenant)).fetchone()
+            if not acc:raise self.error(404,'模拟账户不存在')
+            ctrl=db.execute('SELECT config FROM paper_autopilot WHERE account_id=?',(acc['id'],)).fetchone()
+            ai_m=(json.loads(ctrl['config']).get('aiMode') if ctrl else 'potential')
+            ords=[dict(r) for r in db.execute('SELECT symbol,side,quantity,price,fee,filled_at FROM paper_orders WHERE account_id=? ORDER BY rowid ASC',(acc['id'],))]
+            return handler.response(200,analyze_paper_orders(ords,acc['initial_cash'],aggressive=(ai_m=='turbo_offense')))
+
+        m_flat=re.fullmatch(r'/api/paper/accounts/([^/]+)/flatten',path)
+        if m_flat and method=='POST':
+            db.execute('BEGIN IMMEDIATE')
+            acc=db.execute('SELECT * FROM paper_accounts WHERE id=? AND tenant_id=?',(m_flat[1],tenant)).fetchone()
+            if not acc:raise self.error(404,'模拟账户不存在')
+            stamp_iso=iso_now()
+            db.execute("UPDATE paper_autopilot SET enabled=0,status='stopped',updated_at=? WHERE account_id=?",(stamp_iso,acc['id']))
+            cancelled=db.execute("UPDATE paper_conditional_orders SET status='cancelled',updated_at=? WHERE account_id=? AND status='open'",(stamp_iso,acc['id'])).rowcount
+            mkt=MARKET.get(acc['currency']);sess=trading.session(mkt) if mkt else {'canFill':False,'tradeDate':''}
+            ctrl=db.execute('SELECT config FROM paper_autopilot WHERE account_id=?',(acc['id'],)).fetchone()
+            cfg={**DEFAULTS,**(json.loads(ctrl['config']) if ctrl else {})}
+            closed_syms=[];skipped_syms=[]
+            for p in db.execute('SELECT * FROM paper_positions WHERE account_id=? AND quantity>0',(acc['id'],)).fetchall():
+                if not sess.get('canFill'):
+                    skipped_syms.append({'symbol':p['symbol'],'reason':'当前处于休市或非连续交易时段'});continue
+                avail=max(0,p['quantity']-trading.locked_quantity(db,acc['id'],p['symbol'],mkt,sess['tradeDate']))
+                if avail<=0:
+                    skipped_syms.append({'symbol':p['symbol'],'reason':'当日买入 T+1 锁定中'});continue
+                if self.fill(db,acc,p['symbol'],'sell',avail,'🚨 一键紧急避险市价全平',cfg,time.time()):
+                    closed_syms.append({'symbol':p['symbol'],'quantity':avail})
+                else:
+                    skipped_syms.append({'symbol':p['symbol'],'reason':'源报价过期或受涨跌停限制'})
+            self.event(db,acc['id'],'control',f'🚨 已执行一键紧急避险（停止自动交易、撤单 {cancelled} 笔、平仓 {len(closed_syms)} 只）',{'closed':closed_syms,'skipped':skipped_syms})
+            self.server.paper_events.publish(tenant,acc['id'])
+            return handler.response(200,{'stoppedAutopilot':True,'cancelledConditionals':cancelled,'closedPositions':closed_syms,'skippedPositions':skipped_syms})
+
+        m_cond=re.fullmatch(r'/api/paper/accounts/([^/]+)/conditional-orders',path)
+        if m_cond:
+            acc=db.execute('SELECT * FROM paper_accounts WHERE id=? AND tenant_id=?',(m_cond[1],tenant)).fetchone()
+            if not acc:raise self.error(404,'模拟账户不存在')
+            mkt=MARKET.get(acc['currency'])
+            if method=='GET':
+                rows=[dict(r) for r in db.execute('SELECT id,market,symbol,order_type,side,quantity,trigger_price,secondary_price,oco_group,status,note,triggered_order_id,created_at,updated_at FROM paper_conditional_orders WHERE account_id=? ORDER BY created_at DESC LIMIT 60',(acc['id'],))]
+                return handler.response(200,{'orders':rows})
+            if method=='POST':
+                raw_sym=str(body.get('symbol') or '').strip()
+                sym=raw_sym.split(':',1)[-1] if ':' in raw_sym else raw_sym
+                stock=db.execute('SELECT * FROM market_stocks WHERE market=? AND symbol=?',(mkt,sym)).fetchone()
+                if not stock:raise self.error(404,f'股票 {sym} 不在当前 {mkt} 市场目录中')
+                otype=str(body.get('orderType') or '').strip()
+                if otype not in ('limit_buy','stop_buy','take_profit','stop_loss','oco'):
+                    raise self.error(400,'条件单类型必须为 limit_buy、stop_buy、take_profit、stop_loss 或 oco')
+                qty=int(body.get('quantity') or 0)
+                rule=trading.instrument_profile(db,mkt,sym,stock['name'])
+                if rule['blockedReason']:raise self.error(409,rule['blockedReason'])
+                side_chk='buy' if otype in ('limit_buy','stop_buy') else 'sell'
+                try:trading.validate_quantity(rule,side_chk,qty,qty if side_chk=='sell' else 0)
+                except ValueError as exc:raise self.error(400,str(exc))
+                trig=float(body.get('triggerPrice') or 0)
+                if not math.isfinite(trig) or trig<=0:raise self.error(400,'请填写大于 0 的触发价格')
+                note_txt=str(body.get('note') or '')[:160]
+                stamp_iso=iso_now()
+                # Ensure dataset is pre-staged outside DB lock if needed
+                full_sym=mkt+':'+sym
+                has_ds=db.execute('SELECT 1 FROM datasets WHERE tenant_id=? AND symbol=?',(tenant,full_sym)).fetchone()
+                if not has_ds and getattr(self.server,'live',None):
+                    try:
+                        hist=self.server.live.trading_history(dict(stock))
+                        self.server.live.save_dataset(db,tenant,dict(stock),hist)
+                    except Exception:pass
+                created_ids=[]
+                if otype=='oco':
+                    sec=float(body.get('secondaryPrice') or 0)
+                    if not math.isfinite(sec) or sec<=0 or abs(trig-sec)<1e-6:
+                        raise self.error(400,'OCO 双边保护单需同时提供不相等的止盈触发价与止损触发价')
+                    tp_p,sl_p=(max(trig,sec),min(trig,sec))
+                    oco_grp='oco_'+uuid.uuid4().hex[:16]
+                    for sub_t,sub_p,lbl in [('take_profit',tp_p,'OCO 止盈端'),('stop_loss',sl_p,'OCO 止损端')]:
+                        cid='pcond_'+uuid.uuid4().hex
+                        db.execute('INSERT INTO paper_conditional_orders VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(cid,tenant,acc['id'],mkt,sym,sub_t,'sell',qty,sub_p,None,oco_grp,'open',(note_txt or lbl),None,stamp_iso,stamp_iso))
+                        created_ids.append(cid)
+                else:
+                    cid='pcond_'+uuid.uuid4().hex
+                    db.execute('INSERT INTO paper_conditional_orders VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(cid,tenant,acc['id'],mkt,sym,otype,side_chk,qty,trig,None,None,'open',note_txt,None,stamp_iso,stamp_iso))
+                    created_ids.append(cid)
+                if getattr(self.server,'live',None):self.server.live.quote_wakeup.set()
+                self.wakeup.set()
+                return handler.response(201,{'ids':created_ids})
+
+        m_cancel=re.fullmatch(r'/api/paper/accounts/([^/]+)/conditional-orders/([^/]+)/cancel',path)
+        if m_cancel and method=='POST':
+            acc=db.execute('SELECT * FROM paper_accounts WHERE id=? AND tenant_id=?',(m_cancel[1],tenant)).fetchone()
+            if not acc:raise self.error(404,'模拟账户不存在')
+            row=db.execute('SELECT * FROM paper_conditional_orders WHERE id=? AND account_id=?',(m_cancel[2],acc['id'])).fetchone()
+            if not row:raise self.error(404,'条件单不存在')
+            stamp_iso=iso_now()
+            if row['oco_group']:
+                db.execute("UPDATE paper_conditional_orders SET status='cancelled',updated_at=? WHERE account_id=? AND oco_group=? AND status='open'",(stamp_iso,acc['id'],row['oco_group']))
+            else:
+                db.execute("UPDATE paper_conditional_orders SET status='cancelled',updated_at=? WHERE id=? AND status='open'",(stamp_iso,row['id']))
+            return handler.response(200,{'ok':True})
+        raise self.error(404,'接口不存在')
+
+    def evaluate_conditionals(self,account_id):
+        with self.store.db()as db:
+            open_rows=db.execute("SELECT * FROM paper_conditional_orders WHERE account_id=? AND status='open' ORDER BY created_at ASC",(account_id,)).fetchall()
+            if not open_rows:return 0
+            acc=db.execute('SELECT * FROM paper_accounts WHERE id=?',(account_id,)).fetchone()
+            if not acc:return 0
+            mkt=MARKET.get(acc['currency'])
+            if not mkt or not trading.session(mkt)['canFill']:return 0
+            ctrl=db.execute('SELECT config FROM paper_autopilot WHERE account_id=?',(account_id,)).fetchone()
+            cfg={**DEFAULTS,**(json.loads(ctrl['config']) if ctrl else {})}
+            triggered_n=0
+            for c in open_rows:
+                cur_st=db.execute('SELECT status FROM paper_conditional_orders WHERE id=?',(c['id'],)).fetchone()
+                if not cur_st or cur_st['status']!='open':continue
+                q=self.server.live.fresh_quote(db,c['market'],c['symbol'])
+                if not q or not q.get('fresh'):continue
+                px=float(q['price']);tp=float(c['trigger_price']);ot=c['order_type']
+                hit=(ot=='limit_buy' and px<=tp) or (ot=='stop_buy' and px>=tp) or (ot=='take_profit' and px>=tp) or (ot=='stop_loss' and px<=tp)
+                if not hit:continue
+                full_sym=c['market']+':'+c['symbol']
+                label_map={'limit_buy':'低吸限价条件单触发','stop_buy':'突破追入条件单触发','take_profit':'止盈条件单触发','stop_loss':'止损条件单触发'}
+                reason=f'🎯 {label_map.get(ot,ot)}（现价 {px:.2f} 触及 {tp:.2f}）'
+                if self.fill(db,acc,full_sym,c['side'],int(c['quantity']),reason,cfg,time.time()):
+                    last_oid=db.execute('SELECT id FROM paper_orders WHERE account_id=? AND symbol=? ORDER BY rowid DESC LIMIT 1',(account_id,full_sym)).fetchone()
+                    stamp_iso=iso_now()
+                    db.execute("UPDATE paper_conditional_orders SET status='triggered',triggered_order_id=?,updated_at=? WHERE id=?",(last_oid[0] if last_oid else None,stamp_iso,c['id']))
+                    if c['oco_group']:
+                        db.execute("UPDATE paper_conditional_orders SET status='cancelled_oco',updated_at=? WHERE account_id=? AND oco_group=? AND id<>? AND status='open'",(stamp_iso,account_id,c['oco_group'],c['id']))
+                    triggered_n+=1
+            if triggered_n:
+                self.server.paper_events.publish(acc['tenant_id'],account_id)
+            return triggered_n
     def rotation(self,db,account,candidates,marks,equity,config,day):
         """One conservative replacement, never a claim of expected profit."""
         positions=db.execute('SELECT * FROM paper_positions WHERE account_id=? AND quantity>0',(account['id'],)).fetchall()
@@ -505,6 +645,8 @@ class AutoTrader:
             self.quote_committed(market)
     def cycle(self,identity,force=False):
         started=time.perf_counter_ns()
+        try:self.evaluate_conditionals(identity)
+        except Exception:pass
         try:
             result=self._cycle(identity,force)
         except Exception:
@@ -604,9 +746,13 @@ class AutoTrader:
                         else:
                             eff_stop=min(eff_stop*1.4,max(eff_stop*0.65,2.2*atr_val))
                             eff_trail=min(eff_trail*1.35,max(eff_trail*0.65,2.5*atr_val))
+                scale_row=db.execute('SELECT stage FROM paper_scale_outs WHERE account_id=? AND symbol=?',(identity,p['symbol'])).fetchone()
+                scale_stage=scale_row['stage'] if scale_row else 0
                 if gain<=-eff_stop:reason='触发全攻全守冷血止损（阈值 -%.1f%%）'%(eff_stop*100) if ai_mode=='turbo_offense' else ('触发自适应单股止损（阈值 -%.1f%%）'%(eff_stop*100) if atr_val else '触发单股止损')
                 elif gain>=config['takeProfitPct']/100:reason='触发单股止盈'
                 elif q['price']/peak-1<=-eff_trail:reason='触发棘轮移动锁利 / ATR 止损（回撤 -%.1f%%）'%(eff_trail*100) if atr_val else '触发移动止盈 / 止损'
+                elif scale_stage>=1 and gain<=0.010:
+                    reason='触发半仓止盈后底仓零风险护盾离场（守住 +1.0% 保底利润）'
                 elif ai_mode in ('ai_fusion','hybrid','topk_rotation','turbo_offense') and peak_gain>=max(0.038,1.6*(atr_val or 0.024)) and gain<=0.004:
                     reason='触发浮盈保本锁利（曾涨 %+.1f%%，回落至成本保护线冷血离场）'%(peak_gain*100)
                 if not reason and ai_mode=='turbo_offense' and raw_pos_bars:
@@ -633,10 +779,23 @@ class AutoTrader:
                     qty=max(0,p['quantity']-trading.locked_quantity(db,identity,p['symbol'],market,day))
                     if qty:decisions.append((p['symbol'],'sell',qty,reason))
                     else:self.event(db,identity,'skip','卖出信号已触发，但持仓处于次日可卖锁定',{'symbol':p['symbol'],'reason':reason})
+                elif ai_mode in ('turbo_offense','ai_fusion','topk_rotation') and scale_stage==0 and gain>=max(0.075,2.2*(atr_val or 0.032)):
+                    # Partial Scale-Out: lock 50% profit at Target 1, let remaining 50% run risk-free!
+                    avail_q=max(0,p['quantity']-trading.locked_quantity(db,identity,p['symbol'],market,day))
+                    st_nm=db.execute('SELECT name FROM market_stocks WHERE market=? AND symbol=?',(parts[0],parts[1])).fetchone() if len(parts)==2 else None
+                    rl_s=trading.instrument_profile(db,parts[0],parts[1],st_nm['name'] if st_nm else '') if len(parts)==2 else {'quantityStep':100,'buyMinimum':100}
+                    step_s=rl_s['quantityStep'];min_s=rl_s['buyMinimum']
+                    half_q=(avail_q//2//step_s)*step_s
+                    if half_q>=min_s and (p['quantity']-half_q)>=min_s:
+                        decisions.append((p['symbol'],'sell_scale1',half_q,'💰 阶梯分批止盈：浮盈 %+.1f%% 达首目标，先减半仓（%d 股）落袋锁利，留底仓零风险博翻倍主升浪'%(gain*100,half_q)))
             filled_this_cycle=0;skip_stats={'quotePending':0,'outlookWeak':0,'aiFiltered':0,'ruleBlocked':0,'budgetOrLot':0,'corrCluster':0}
             for symbol,side,quantity,reason in decisions:
                 if count>=config['maxDailyTrades']:break
-                if self.fill(db,account,symbol,side,quantity,reason,config,stamp):count+=1;filled_this_cycle+=1
+                real_side='sell' if side=='sell_scale1' else side
+                if self.fill(db,account,symbol,real_side,quantity,reason,config,stamp):
+                    count+=1;filled_this_cycle+=1
+                    if side=='sell_scale1':
+                        db.execute('INSERT INTO paper_scale_outs VALUES(?,?,1,?) ON CONFLICT(account_id,symbol) DO UPDATE SET stage=1,updated_at=excluded.updated_at',(identity,symbol,iso_now()))
             candidates=self.candidates(db,account['tenant_id'],account['currency'],config['buyScore'],ai_mode=ai_mode)
             if stale:
                 self.event(db,identity,'wait','部分持仓报价过期：继续选股与有效持仓卖出，暂停新增买入及账户回撤更新',{'symbols':stale,'candidates':len(candidates),'equity':None})
@@ -649,6 +808,9 @@ class AutoTrader:
             rt_cost=_round_trip_cost(market,config)
             eff_reserve_pct=max(config['reservePct'],(1.0-regime_info.get('exposureCap',1.0))*100.0)
             eff_ai_buy=config.get('aiBuyScore',55)+regime_info.get('scoreBonus',0.0)
+            ord_hist=[dict(r) for r in db.execute('SELECT symbol,side,quantity,price,fee FROM paper_orders WHERE account_id=? ORDER BY rowid ASC',(identity,))]
+            sizing_info=analyze_paper_orders(ord_hist,account['initial_cash'],aggressive=(ai_mode=='turbo_offense'))['sizing']
+            streak_mult=float(sizing_info['multiplier'])
             # Floating-profit Pyramiding (全攻全守浮盈顺势加仓) for winning leaders in turbo_offense mode
             if ai_mode=='turbo_offense' and count<config['maxDailyTrades']:
                 for p in db.execute('SELECT * FROM paper_positions WHERE account_id=? AND quantity>0',(identity,)).fetchall():
@@ -718,6 +880,9 @@ class AutoTrader:
                     else:
                         buy_reason='AI 实时融合买入（%.1f 分，扣费净预期 %+.2f%%，仓位系数 %.0f%%）'%(ai_pred.get('score',0),net_edge*100,size_scale*100)
                 cash=db.execute('SELECT cash FROM paper_accounts WHERE id=?',(identity,)).fetchone()[0]
+                size_scale=max(0.35,min(1.30,size_scale*streak_mult))
+                if streak_mult!=1.0:
+                    buy_reason+=f' · {sizing_info["label"]}'
                 eff_pos_pct=min(60.0,config['maxPositionPct']*size_scale)
                 budget=min(equity*eff_pos_pct/100,cash-equity*eff_reserve_pct/100)
                 if ai_mode=='topk_rotation':
@@ -758,6 +923,10 @@ class AutoTrader:
             if value.get('reused'):
                 db.execute('RELEASE auto_order');return False
             self.event(db,account['id'],'filled',reason,{'symbol':symbol,'side':side,'quantity':quantity,'order':value});db.execute('RELEASE auto_order')
+            if side=='sell':
+                rem_pos=db.execute('SELECT quantity FROM paper_positions WHERE account_id=? AND symbol=?',(account['id'],symbol)).fetchone()
+                if not rem_pos or rem_pos['quantity']<=0:
+                    db.execute('DELETE FROM paper_scale_outs WHERE account_id=? AND symbol=?',(account['id'],symbol))
             if getattr(self.server,'qmt',None) and account['currency']=='CNY':
                 self.server.qmt.mirror_fill_async(account['tenant_id'],account['id'],symbol,side,quantity,value.get('price'),reason)
             return True
@@ -770,7 +939,13 @@ class AutoTrader:
                 self.wakeup.wait(1);self.wakeup.clear()
                 with self.dirty_lock:dirty=self.dirty_markets.copy();self.dirty_markets.clear()
                 try:
-                    with self.store.db()as db:accounts=[dict(r)for r in db.execute('SELECT p.account_id,a.currency FROM paper_autopilot p JOIN paper_accounts a ON a.id=p.account_id WHERE p.enabled=1')]
+                    with self.store.db()as db:
+                        accounts=[dict(r)for r in db.execute('SELECT p.account_id,a.currency FROM paper_autopilot p JOIN paper_accounts a ON a.id=p.account_id WHERE p.enabled=1')]
+                        cond_accs=[r[0] for r in db.execute("SELECT DISTINCT account_id FROM paper_conditional_orders WHERE status='open'").fetchall()]
+                    for cid_acc in cond_accs:
+                        if stop.is_set():break
+                        try:self.evaluate_conditionals(cid_acc)
+                        except Exception:pass
                     for account in accounts:
                         if stop.is_set():break
                         identity=account['account_id']
