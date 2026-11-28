@@ -95,8 +95,8 @@ async function dashboard(){
     $('#command-overview-slot').innerHTML=`
       <div class="stats">
         ${stat('股票工作区账户', (ov.spotAccounts?.length||0)+' 个账户', '运行中自动机 '+ov.activeSpotAutopilots+' 个 · 条件单 '+ov.openConditionalOrders+' 笔 · TWAP '+(ov.activeTwapPlans||0)+' 笔')}
-        ${stat('7×24h 永续合约总净值', money(fEq)+' USDT', '未实现盈亏 '+(fUpnl>=0?'+':'')+money(fUpnl)+' U · 自动滚仓 '+fAuto+' 个', fUpnl>=0?'green':'red')}
-        ${stat('A 股实盘跟单 & 战情哨兵', ov.qmtActiveMirrors+' 个QMT镜像 / '+(ov.enabledWebhooks||0)+' 个告警群', '支持飞书 · 钉钉 · 企微 · Telegram 7×24h 推送')}
+        ${stat('7×24h 永续合约总净值', money(fEq)+' USDT', '未实现盈亏 '+(fUpnl>=0?'+':'')+money(fUpnl)+' U · 滚仓 '+fAuto+' 个 · 中性套利 '+(ov.openArbPairs||0)+' 组', fUpnl>=0?'green':'red')}
+        ${stat('实盘网关 & 宏观防插针盾', ov.qmtActiveMirrors+' 个QMT / '+(ov.enabledWebhooks||0)+' 个告警群', (ov.activeMacroShields||0)>0?('🛡️ 当前有 '+ov.activeMacroShields+' 个宏观避险盾生效中'):'可一键开启 CPI/议息防插针护盾')}
         ${stat('全市场 AI 选股引擎', '13,926 股就绪', 'A股 5,345 · 港股 2,761 · 美股 5,820')}
       </div>
       <div class="grid">
@@ -181,7 +181,15 @@ async function dashboard(){
           </form>
           <div id="cmd-wh-list" style="margin-top:8px"></div>
         </section>
-      </div>`;
+      </div>
+      <section class="panel" style="margin-top:14px">
+        <div class="panel-head"><h2>🛡️ 宏观插针避险护盾（CPI / 非农 / 美联储议息高危窗口防双杀）</h2><span class="pill">限高倍杠杆 + 浮盈单自动上移保本</span></div>
+        <div class="toolbar">
+          <button type="button" class="primary" id="cmd-macro-quick2h">🛡️ 一键开启未来 2 小时防插针护盾（全市场限杠杆 ≤3x + 持仓自动锁保本）</button>
+          <button type="button" id="cmd-macro-quick6h">开启 6 小时议息夜护盾（CRYPTO 限 ≤2x）</button>
+        </div>
+        <div id="cmd-macro-list" style="margin-top:8px"></div>
+      </section>`;
     bindCommandRiskAndAlerts(token);
   }catch(e){
     if($('#command-overview-slot'))$('#command-overview-slot').innerHTML='';
@@ -235,6 +243,19 @@ async function bindCommandRiskAndAlerts(token){
       }catch(err){box.innerHTML=`<div class="error">${escape(err.message)}</div>`;}
     };
   }
+  const loadMacro=async()=>{
+    const mbox=$('#cmd-macro-list');if(!mbox)return;
+    try{
+      const r=await api('/api/risk/macro-shield');
+      if(token!==state.pageToken||!$('#cmd-macro-list'))return;
+      const ws=r.windows||[];
+      mbox.innerHTML=ws.length?`<div class="table-scroll" style="max-height:140px"><table><thead><tr><th>护盾事件</th><th>范围</th><th>杠杆上限</th><th>状态 / 结束时间</th><th>操作</th></tr></thead><tbody>${ws.map(w=>`<tr><td><strong>${escape(w.title)}</strong></td><td>${escape(w.marketScope)}</td><td>≤ ${w.maxLeverageCap}x</td><td><span class="badge ${w.active?'confirmed':'pending'}">${w.active?'生效护航中':'已过期'}</span> <span class="mini-label">${escape(new Date(w.ends_at).toLocaleString('zh-CN'))}</span></td><td><button type="button" data-mblk-del="${escape(w.id)}">解除</button></td></tr>`).join('')}</tbody></table></div>`:'<p class="footer-note">当前未设置高危宏观窗口护盾。遇到美国 CPI、非农或议息决议公布前，点击上方按钮即可自动收紧新开杠杆并为浮盈仓位挂上保本盾。</p>';
+      mbox.querySelectorAll('[data-mblk-del]').forEach(b=>b.onclick=async()=>{await api('/api/risk/macro-shield/'+encodeURIComponent(b.dataset.mblkDel)+'/delete','POST',{});toast('已解除宏观避险窗口');loadMacro();});
+    }catch{}
+  };
+  loadMacro();
+  if($('#cmd-macro-quick2h'))$('#cmd-macro-quick2h').onclick=async()=>{try{await api('/api/risk/macro-shield','POST',{title:'CPI / 非农高危防插针护盾 (2h)',marketScope:'ALL',durationMinutes:120,maxLeverageCap:3,autoBreakeven:true});toast('🛡️ 未来 2 小时防插针护盾已激活！');loadMacro();}catch(e){toast(e.message);}};
+  if($('#cmd-macro-quick6h'))$('#cmd-macro-quick6h').onclick=async()=>{try{await api('/api/risk/macro-shield','POST',{title:'美联储议息夜防天地针护盾 (6h)',marketScope:'CRYPTO',durationMinutes:360,maxLeverageCap:2,autoBreakeven:true});toast('🛡️ 6 小时合约议息夜护盾已激活！');loadMacro();}catch(e){toast(e.message);}};
 }
 
 const AUTO_MODE_GUIDES={
@@ -308,8 +329,18 @@ function drawRealDatasets(){
 function backtestPage(){
   const saved=state.report?.report.parameters || {};const defaults={initialCash:100000,fast:5,slow:20,feeBps:3,slippageBps:5,maxPositionPct:80,stopLossPct:10,maxDrawdownPct:20,lotSize:1,settlementDays:0,annualDays:252,aiBuyThreshold:0.008,aiSellThreshold:-0.008,aiLgbmWeight:0.6,aiHorizon:5};
   $('#content').innerHTML=heading('STRATEGY RESEARCH','策略回测','以参数化策略或本地 AI 策略模型（Kronos + LightGBM Alpha158）验证研究假设。报告保存输入参数、费用与逐笔成交。')+
-  `<section class="panel"><div class="panel-head"><h2>配置研究任务</h2><span class="pill">日线 · 仅做多 · 无杠杆</span></div>${!state.data.length?'<div class="notice warn">请先到行情数据页导入至少一份日线数据。</div>':''}<form id="backtest-form"><div class="form-grid"><div class="field"><label for="datasetId">行情数据集</label><select id="datasetId" name="datasetId" required>${options(state.data,state.report?.datasetId)}</select></div><div class="field"><label for="strategy">策略</label><select id="strategy" name="strategy"><option value="turbo_offense" ${saved.strategy==='turbo_offense'?'selected':''}>⚡ 全攻全守狂暴策略（突破点火 + 浮盈加仓 + 半仓锁利）</option><option value="ai_fusion" ${saved.strategy==='ai_fusion'?'selected':''}>AI 融合策略（Kronos + LightGBM Alpha158）</option><option value="ai_lgbm" ${saved.strategy==='ai_lgbm'?'selected':''}>AI 因子策略（LightGBM Alpha158）</option><option value="sma" ${!saved.strategy||saved.strategy==='sma'?'selected':''}>双均线趋势策略</option><option value="buy_hold" ${saved.strategy==='buy_hold'?'selected':''}>买入并持有</option></select><small class="mode-inline-note" id="backtest-strategy-note">${escape(BACKTEST_STRATEGY_GUIDES[saved.strategy||'sma'])}</small></div>${field('initialCash','初始资金',saved.initialCash??defaults.initialCash,'number','min="100" max="1000000000" required')}</div><div class="form-grid">${[['fast','短均线周期',2,250],['slow','长均线周期',3,500],['aiBuyThreshold','AI 买入收益阈值',-0.1,0.2],['aiSellThreshold','AI 卖出收益阈值',-0.2,0.1],['aiLgbmWeight','AI 中 LightGBM 权重',0,1],['aiHorizon','AI 预测交易日数',1,20],['feeBps','券商佣金假设（基点）',0,1000],['slippageBps','单边滑点（基点）',0,1000],['maxPositionPct','每次建仓资金上限（%）',1,100],['stopLossPct','收盘止损阈值（%）',1,100],['maxDrawdownPct','回撤熔断阈值（%）',1,100],['annualDays','Sharpe 年化交易日数',1,366]].map(([name,label,min,max])=>field(name,label,saved[name]??defaults[name],'number',`min="${min}" max="${max}" step="${['aiBuyThreshold','aiSellThreshold'].includes(name)?'0.001':['aiLgbmWeight'].includes(name)?'0.05':['feeBps','slippageBps','maxPositionPct','stopLossPct','maxDrawdownPct'].includes(name)?'0.1':'1'}" required`)).join('')}</div><div class="notice">AI 策略：收盘时点仅使用历史日线计算 Alpha158 因子（LightGBM）与 Kronos 预测路径，融合预测收益 ≥ 买入阈值时做多，≤ 卖出阈值时离场，下一有成交量日线开盘执行。双均线：短均线高于长均线做多。回撤触发后停止新增买入。</div><div class="notice" id="backtest-market-rules">正在核验标的交易规则…</div><div class="error" id="backtest-error" role="alert"></div><button class="primary" type="submit" ${!state.data.length?'disabled':''}>▷ 运行回测</button></form></section><div id="report"></div><section class="panel"><h2>历史研究报告</h2>${historyTable(state.history)}</section>`;
+  `<section class="panel"><div class="panel-head"><h2>配置研究任务</h2><span class="pill">日线 · 仅做多 · 无杠杆</span></div>${!state.data.length?'<div class="notice warn">请先到行情数据页导入至少一份日线数据。</div>':''}<form id="backtest-form"><div class="form-grid"><div class="field"><label for="datasetId">行情数据集</label><select id="datasetId" name="datasetId" required>${options(state.data,state.report?.datasetId)}</select></div><div class="field"><label for="strategy">策略</label><select id="strategy" name="strategy"><option value="turbo_offense" ${saved.strategy==='turbo_offense'?'selected':''}>⚡ 全攻全守狂暴策略（突破点火 + 浮盈加仓 + 半仓锁利）</option><option value="ai_fusion" ${saved.strategy==='ai_fusion'?'selected':''}>AI 融合策略（Kronos + LightGBM Alpha158）</option><option value="ai_lgbm" ${saved.strategy==='ai_lgbm'?'selected':''}>AI 因子策略（LightGBM Alpha158）</option><option value="sma" ${!saved.strategy||saved.strategy==='sma'?'selected':''}>双均线趋势策略</option><option value="buy_hold" ${saved.strategy==='buy_hold'?'selected':''}>买入并持有</option></select><small class="mode-inline-note" id="backtest-strategy-note">${escape(BACKTEST_STRATEGY_GUIDES[saved.strategy||'sma'])}</small></div>${field('initialCash','初始资金',saved.initialCash??defaults.initialCash,'number','min="100" max="1000000000" required')}</div><div class="form-grid">${[['fast','短均线周期',2,250],['slow','长均线周期',3,500],['aiBuyThreshold','AI 买入收益阈值',-0.1,0.2],['aiSellThreshold','AI 卖出收益阈值',-0.2,0.1],['aiLgbmWeight','AI 中 LightGBM 权重',0,1],['aiHorizon','AI 预测交易日数',1,20],['feeBps','券商佣金假设（基点）',0,1000],['slippageBps','单边滑点（基点）',0,1000],['maxPositionPct','每次建仓资金上限（%）',1,100],['stopLossPct','收盘止损阈值（%）',1,100],['maxDrawdownPct','回撤熔断阈值（%）',1,100],['annualDays','Sharpe 年化交易日数',1,366]].map(([name,label,min,max])=>field(name,label,saved[name]??defaults[name],'number',`min="${min}" max="${max}" step="${['aiBuyThreshold','aiSellThreshold'].includes(name)?'0.001':['aiLgbmWeight'].includes(name)?'0.05':['feeBps','slippageBps','maxPositionPct','stopLossPct','maxDrawdownPct'].includes(name)?'0.1':'1'}" required`)).join('')}</div><div class="notice">AI 策略：收盘时点仅使用历史日线计算 Alpha158 因子（LightGBM）与 Kronos 预测路径，融合预测收益 ≥ 买入阈值时做多，≤ 卖出阈值时离场，下一有成交量日线开盘执行。双均线：短均线高于长均线做多。回撤触发后停止新增买入。</div><div class="notice" id="backtest-market-rules">正在核验标的交易规则…</div><div class="error" id="backtest-error" role="alert"></div><div class="toolbar"><button class="primary" type="submit" ${!state.data.length?'disabled':''}>▷ 运行回测</button><button type="button" id="bt-wf-opt" ${!state.data.length?'disabled':''}>🧬 Walk-Forward 70/30 防过拟合自动寻优</button></div><div id="bt-wf-slot"></div></form></section><div id="report"></div><section class="panel"><h2>历史研究报告</h2>${historyTable(state.history)}</section>`;
   $('#strategy').onchange=e=>{const n=$('#backtest-strategy-note');if(n)n.textContent=BACKTEST_STRATEGY_GUIDES[e.target.value]||'';};
+  if($('#bt-wf-opt'))$('#bt-wf-opt').onclick=async()=>{
+    const btn=$('#bt-wf-opt'),slot=$('#bt-wf-slot');btn.disabled=true;btn.textContent='正在 70/30 滚动寻优…';
+    try{
+      const r=await api('/api/optimize/walk-forward','POST',{venue:'stock',datasetId:$('#datasetId').value});
+      const rec=r.recommended||{},p=rec.params||{};
+      slot.innerHTML=`<div class="notice" style="margin-top:8px"><strong>🧬 Walk-Forward 最优防过拟合参数（${escape(r.overfitStatus)}）</strong>：快线 <code>${p.fast}</code> / 慢线 <code>${p.slow}</code> / 止损 <code>${p.stopLossPct}%</code> · 样本内收益 <b>${rec.inSampleReturnPct}%</b> → 样本外盲测收益 <b class="${rec.outOfSampleReturnPct>=0?'green':'red'}">${rec.outOfSampleReturnPct}%</b>（回撤 ${rec.outOfSampleDrawdownPct}%） <button type="button" id="bt-apply-wf">⚡ 一键填入表单</button></div>`;
+      $('#bt-apply-wf').onclick=()=>{if($('#strategy'))$('#strategy').value='sma';if($('#fast'))$('#fast').value=p.fast;if($('#slow'))$('#slow').value=p.slow;if($('#stopLossPct'))$('#stopLossPct').value=p.stopLossPct;toast('已填入样本外验证最优参数！');};
+    }catch(e){if(slot)slot.innerHTML=`<div class="error">${escape(e.message)}</div>`;}
+    finally{btn.disabled=false;btn.textContent='🧬 Walk-Forward 70/30 防过拟合自动寻优';}
+  };
   $('#backtest-form').onsubmit=async event=>{event.preventDefault();const button=event.submitter;button.disabled=true;button.textContent='正在计算…';try{const values=Object.fromEntries(new FormData(event.target));const datasetId=values.datasetId;delete values.datasetId;for(const key of Object.keys(values))if(key!=='strategy')values[key]=Number(values[key]);state.report=await api('/api/backtests','POST',{datasetId,parameters:values});await refresh();backtestPage();toast('回测完成，报告已保存。');$('#report').scrollIntoView({behavior:'smooth'});}catch(e){$('#backtest-error').textContent=e.message;}finally{button.disabled=false;button.textContent='▷ 运行回测';}};
   const rulePreview=async()=>{const id=$('#datasetId').value;if(!id)return;try{const d=await api('/api/datasets/'+id);if($('#datasetId')?.value===id&&$('#backtest-market-rules'))$('#backtest-market-rules').innerHTML=ruleSummary(d.tradingRules)+'<br>手数与可卖限制由后台按市场强制应用。'+(d.market==='US'?'回测资金交收按后续日线近似延后释放。':'');}catch(e){toast(e.message);}};$('#datasetId').onchange=rulePreview;rulePreview();
   if(state.report)showReport(state.report);bindHistory();

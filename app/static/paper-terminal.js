@@ -290,14 +290,15 @@ async function loadTerminalProAnalytics(accountId){
   setPaperText(badge,sz.label);
   badge.className='badge '+(sz.regime==='hot_hand'?'confirmed':sz.regime==='normal'?'waiting_confirmation':'failed');
  }
+ const doc=d.tradeDoctor||{};
  patchPaperRegion(target,`<dl>${[
   ['完成回合胜率',d.winRate==null?'尚无平仓':(d.winRate*100).toFixed(1)+'% ('+d.winCount+'胜/'+d.lossCount+'负)'],
-  ['盈亏比 (Profit Factor)',d.profitFactor==null?'—':d.profitFactor.toFixed(2)],
+  ['盈亏比 / 半凯利 f*',(d.profitFactor==null?'—':d.profitFactor.toFixed(2))+' / '+(sz.halfKellyPct!=null?sz.halfKellyPct+'%':'—')],
   ['单笔平均期望值',money(d.expectancy)+' '+state.account.currency],
   ['已实现净盈亏',(d.realizedNetPnl>=0?'+':'')+money(d.realizedNetPnl)+' '+state.account.currency],
-  ['累计手续费磨损',money(d.totalFees)+' ('+d.feeDragPct+'%)'],
+  ['MFE 最高浮盈 / MAE 浮亏',(doc.avgMfePct==null?'—':'+'+doc.avgMfePct+'%')+' / '+(doc.avgMaePct==null?'—':doc.avgMaePct+'%')],
   ['最长连胜 / 连亏',d.maxWinStreak+' 连胜 / '+d.maxLossStreak+' 连亏'],
- ].map(([k,v])=>`<div><dt>${k}</dt><dd>${v}</dd></div>`).join('')}</dl><p class="footer-note">反马丁机制：连胜顺风期自动加码至 1.15x，连亏 ≥2 笔自动缩仓至 0.65x/0.45x 防连续回撤。</p>`);
+ ].map(([k,v])=>`<div><dt>${k}</dt><dd>${v}</dd></div>`).join('')}</dl><div class="notice" style="margin-top:8px;font-size:12px">${escape(doc.diagnosis||'半凯利 + 反马丁复利引擎在线：胜率与盈亏比提升时平滑放大头寸，连亏自动触发护盾缩仓。')}</div>`);
 }
 function renderTerminalCondForm(accountId,market){
  const slot=$('#terminal-cond-form-slot');if(!slot)return;

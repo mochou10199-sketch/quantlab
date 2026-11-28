@@ -622,7 +622,204 @@ class RiskOpsService:
             db.execute("UPDATE twap_plans SET status='cancelled',last_note='用户手动终止剩余拆单',updated_at=? WHERE id=? AND tenant_id=? AND status IN ('active','paused_slippage')", (iso_now(), m_tw_cancel[1], tenant))
             return handler.response(200, {'ok': True})
 
+        if path == '/api/risk/macro-shield':
+            now_iso = iso_now()
+            if method == 'GET':
+                rows = [dict(r) for r in db.execute('SELECT * FROM macro_blackout_windows WHERE tenant_id=? ORDER BY ends_at DESC LIMIT 30', (tenant,)).fetchall()]
+                for r in rows:
+                    r.pop('tenant_id', None)
+                    r['active'] = bool(r['starts_at'] <= now_iso <= r['ends_at'])
+                return handler.response(200, {'windows': rows})
+            if method == 'POST':
+                title = str(body.get('title') or '美联储议息 / CPI 防插针窗口').strip()[:80]
+                scope = str(body.get('marketScope') or 'ALL').upper()
+                if scope not in ('ALL', 'CRYPTO', 'STOCK', 'CN', 'HK', 'US'):
+                    raise self.error(400, '作用域必须为 ALL、CRYPTO、STOCK、CN、HK 或 US')
+                dur_mins = max(5, min(4320, int(body.get('durationMinutes') or 120)))
+                from datetime import timedelta
+                start_dt = datetime.fromisoformat(body['startsAt']) if body.get('startsAt') else datetime.now(timezone.utc)
+                end_dt = datetime.fromisoformat(body['endsAt']) if body.get('endsAt') else (start_dt + timedelta(minutes=dur_mins))
+                if end_dt <= start_dt:
+                    raise self.error(400, '护盾结束时间必须晚于开始时间')
+                auto_be = 1 if bool(body.get('autoBreakeven', True)) else 0
+                lev_cap = max(1, min(20, int(body.get('maxLeverageCap') or 3)))
+                mid = 'mblk_' + uuid.uuid4().hex
+                db.execute(
+                    'INSERT INTO macro_blackout_windows VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                    (mid, tenant, title, scope, str(body.get('severity') or 'high'), start_dt.isoformat(), end_dt.isoformat(), auto_be, lev_cap, str(body.get('note') or '')[:160], now_iso),
+                )
+                return handler.response(201, {
+                    'id': mid,
+                    'title': title,
+                    'marketScope': scope,
+                    'startsAt': start_dt.isoformat(),
+                    'endsAt': end_dt.isoformat(),
+                    'maxLeverageCap': lev_cap,
+                    'autoBreakeven': bool(auto_be),
+                    'active': True,
+                })
+
+        m_blk_del = re.fullmatch(r'/api/risk/macro-shield/([^/]+)/delete', path)
+        if m_blk_del and method == 'POST':
+            db.execute('DELETE FROM macro_blackout_windows WHERE id=? AND tenant_id=?', (m_blk_del[1], tenant))
+            return handler.response(200, {'ok': True})
+
+        if path == '/api/optimize/walk-forward' and method == 'POST':
+            return handler.response(200, self.run_walk_forward_optimizer(db, tenant, body))
+
+        if path == '/api/optimize/apply' and method == 'POST':
+            venue = str(body.get('venue') or 'futures').lower()
+            acc_id = str(body.get('accountId') or '').strip()
+            params = body.get('params') if isinstance(body.get('params'), dict) else {}
+            if venue == 'futures':
+                row = db.execute('SELECT * FROM futures_accounts WHERE id=? AND tenant_id=?', (acc_id, tenant)).fetchone()
+                if not row:
+                    raise self.error(404, '合约账户不存在')
+                from futures_engine import FUTURES_DEFAULTS, FUTURES_LIMITS
+                merged = {**FUTURES_DEFAULTS, **json.loads(row['config_json'] or '{}')}
+                for k in ('entryScore', 'stopLossRoePct', 'atrStopMult', 'trailingMult'):
+                    if k in params and k in FUTURES_LIMITS:
+                        lo, hi = FUTURES_LIMITS[k]
+                        merged[k] = max(lo, min(hi, float(params[k])))
+                db.execute('UPDATE futures_accounts SET config_json=?,updated_at=? WHERE id=?', (json.dumps(merged), iso_now(), acc_id))
+                return handler.response(200, {'applied': True, 'venue': 'futures', 'accountId': acc_id, 'config': merged})
+            if venue == 'stock':
+                acc = db.execute('SELECT * FROM paper_accounts WHERE id=? AND tenant_id=?', (acc_id, tenant)).fetchone()
+                if not acc:
+                    raise self.error(404, '股票模拟账户不存在')
+                from auto_trader import DEFAULTS as AUTO_DEFAULTS
+                old = db.execute('SELECT * FROM paper_autopilot WHERE account_id=?', (acc_id,)).fetchone()
+                merged = {**AUTO_DEFAULTS, **(json.loads(old['config']) if old else {})}
+                for k in ('stopLossPct', 'trailingPct', 'maxPositionPct', 'buyScore', 'aiBuyScore'):
+                    if k in params:
+                        merged[k] = float(params[k])
+                db.execute(
+                    'INSERT INTO paper_autopilot(account_id,tenant_id,enabled,config,status,updated_at) VALUES(?,?,0,?,?,?) ON CONFLICT(account_id) DO UPDATE SET config=excluded.config,updated_at=excluded.updated_at',
+                    (acc_id, tenant, json.dumps(merged), 'stopped', iso_now()),
+                )
+                return handler.response(200, {'applied': True, 'venue': 'stock', 'accountId': acc_id, 'config': merged})
+            raise self.error(400, '不支持的目标通道')
+
         raise self.error(404, '风控与智能执行接口不存在')
+
+    # -------------------- 4. Walk-Forward Anti-Overfitting Optimizer --------------------
+    def run_walk_forward_optimizer(self, db, tenant, body):
+        venue = str(body.get('venue') or 'futures').lower()
+        if venue == 'futures':
+            from futures_engine import FUTURES_UNIVERSE, simulate_futures_backtest
+            symbol = str(body.get('symbol') or 'BTCUSDT').upper()
+            if symbol not in FUTURES_UNIVERSE:
+                raise self.error(400, f'不支持的合约标的：{symbol}')
+            interval = str(body.get('interval') or '1h')
+            if interval not in ('5m', '15m', '1h', '4h', '1d'):
+                interval = '1h'
+            lev = max(1, min(30, int(body.get('leverage') or 5)))
+            bars = body.get('bars') if isinstance(body.get('bars'), list) else self.server.futures.client.klines(symbol, interval=interval, limit=360, cache_ttl=30.0)
+            if len(bars) < 120:
+                raise self.error(409, '历史 K 线不足 120 根，无法执行 70/30 Walk-Forward 样本外防过拟合寻优')
+            split = max(65, int(len(bars) * 0.70))
+            is_bars = bars[:split]
+            # Pad 35 warmup bars before OOS window so causal indicators have history without leaking future labels
+            oos_bars = bars[max(0, split - 35):]
+
+            grid = [
+                {'entryScore': sc, 'stopLossRoePct': sl, 'atrStopMult': am, 'trailingMult': round(am + 0.3, 1)}
+                for sc in (60.0, 65.0, 70.0)
+                for sl in (4.5, 6.5, 9.0)
+                for am in (1.3, 1.7, 2.2)
+            ]
+            scored = []
+            for cand in grid:
+                is_res = simulate_futures_backtest(symbol, is_bars, leverage=lev, initial_balance=10000.0, config=cand)
+                if is_res['liquidations'] > 0:
+                    continue
+                calmar = is_res['totalReturnPct'] / max(3.0, is_res['maxDrawdownPct'])
+                scored.append((calmar, is_res['totalReturnPct'], cand, is_res))
+            if not scored:
+                raise self.error(409, '当前杠杆在训练期内均触发强平，请调低杠杆后再寻优')
+            scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+
+            leaderboard = []
+            for calmar_is, _, cand, is_res in scored[:5]:
+                oos_res = simulate_futures_backtest(symbol, oos_bars, leverage=lev, initial_balance=10000.0, config=cand)
+                leaderboard.append({
+                    'params': cand,
+                    'inSampleReturnPct': is_res['totalReturnPct'],
+                    'inSampleDrawdownPct': is_res['maxDrawdownPct'],
+                    'inSampleCalmar': round(calmar_is, 2),
+                    'outOfSampleReturnPct': oos_res['totalReturnPct'],
+                    'outOfSampleDrawdownPct': oos_res['maxDrawdownPct'],
+                    'outOfSampleLiquidations': oos_res['liquidations'],
+                })
+            # Pick candidate among top-3 IS winners with strongest risk-adjusted OOS survival
+            best = max(leaderboard[:3], key=lambda item: item['outOfSampleReturnPct'] - item['outOfSampleDrawdownPct'] * 0.6 - item['outOfSampleLiquidations'] * 50.0)
+            overfit_status = 'HEALTHY' if best['outOfSampleReturnPct'] >= 0 and best['outOfSampleLiquidations'] == 0 else ('CAUTION' if best['outOfSampleReturnPct'] > -5.0 else 'OVERFIT_WARNING')
+            return {
+                'venue': 'futures',
+                'symbol': symbol,
+                'interval': interval,
+                'leverage': lev,
+                'inSampleBars': len(is_bars),
+                'outOfSampleBars': len(bars) - split,
+                'overfitStatus': overfit_status,
+                'recommended': best,
+                'leaderboard': leaderboard,
+            }
+
+        if venue == 'stock':
+            from quant import backtest
+            ds_id = str(body.get('datasetId') or '').strip()
+            row = db.execute('SELECT * FROM datasets WHERE id=? AND tenant_id=?', (ds_id, tenant)).fetchone()
+            if not row:
+                raise self.error(404, '请先选择一个有效股票日线数据集')
+            bars = json.loads(row['bars'])
+            if len(bars) < 90:
+                raise self.error(409, '股票日线不足 90 根，无法执行 70/30 样本外寻优')
+            split = int(len(bars) * 0.70)
+            is_bars = bars[:split]
+            oos_bars = bars[max(0, split - 35):]
+            grid = [
+                {'strategy': 'sma', 'fast': f, 'slow': s, 'stopLossPct': sl, 'maxPositionPct': 85}
+                for f in (5, 8, 12)
+                for s in (20, 30, 45)
+                if f < s
+                for sl in (6, 8, 11)
+            ]
+            scored = []
+            for cand in grid:
+                try:
+                    rep = backtest(is_bars, cand)
+                    m = rep['metrics']
+                    calmar = (m['totalReturn'] * 100.0) / max(2.5, m['maxDrawdown'] * 100.0)
+                    scored.append((calmar, m['totalReturn'], cand, m))
+                except Exception:
+                    continue
+            scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            leaderboard = []
+            for cal_is, _, cand, m_is in scored[:5]:
+                rep_oos = backtest(oos_bars, cand)
+                m_oos = rep_oos['metrics']
+                leaderboard.append({
+                    'params': cand,
+                    'inSampleReturnPct': round(m_is['totalReturn'] * 100.0, 2),
+                    'inSampleDrawdownPct': round(m_is['maxDrawdown'] * 100.0, 2),
+                    'inSampleCalmar': round(cal_is, 2),
+                    'outOfSampleReturnPct': round(m_oos['totalReturn'] * 100.0, 2),
+                    'outOfSampleDrawdownPct': round(m_oos['maxDrawdown'] * 100.0, 2),
+                })
+            best = max(leaderboard[:3], key=lambda item: item['outOfSampleReturnPct'] - item['outOfSampleDrawdownPct'] * 0.5)
+            overfit_status = 'HEALTHY' if best['outOfSampleReturnPct'] >= 0 else 'CAUTION'
+            return {
+                'venue': 'stock',
+                'datasetId': ds_id,
+                'symbol': row['symbol'],
+                'inSampleBars': len(is_bars),
+                'outOfSampleBars': len(bars) - split,
+                'overfitStatus': overfit_status,
+                'recommended': best,
+                'leaderboard': leaderboard,
+            }
+        raise self.error(400, '寻优目标通道必须为 futures 或 stock')
 
     def start(self, stop_event):
         def loop():

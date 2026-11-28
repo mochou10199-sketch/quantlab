@@ -548,7 +548,8 @@ class AutoTrader:
             ctrl=db.execute('SELECT config FROM paper_autopilot WHERE account_id=?',(acc['id'],)).fetchone()
             ai_m=(json.loads(ctrl['config']).get('aiMode') if ctrl else 'potential')
             ords=[dict(r) for r in db.execute('SELECT symbol,side,quantity,price,fee,filled_at FROM paper_orders WHERE account_id=? ORDER BY rowid ASC',(acc['id'],))]
-            return handler.response(200,analyze_paper_orders(ords,acc['initial_cash'],aggressive=(ai_m=='turbo_offense')))
+            exc_rows=[dict(r) for r in db.execute("SELECT symbol,side,mfe_pct,mae_pct,realized_pct,closed_at FROM trade_excursions_log WHERE account_id=? AND venue='paper' ORDER BY id DESC LIMIT 40",(acc['id'],))]
+            return handler.response(200,analyze_paper_orders(ords,acc['initial_cash'],aggressive=(ai_m=='turbo_offense'),excursions=exc_rows))
 
         m_flat=re.fullmatch(r'/api/paper/accounts/([^/]+)/flatten',path)
         if m_flat and method=='POST':
@@ -863,11 +864,27 @@ class AutoTrader:
             count=sum(trading.local_time(market,datetime.fromisoformat(r['created_at'])).date().isoformat()==day for r in db.execute("SELECT created_at FROM paper_auto_events WHERE account_id=? AND kind='filled'",(identity,)))
             decisions=[]
             ai_mode=config.get('aiMode','potential')
+            now_iso_ev=iso_now()
+            active_macro=db.execute("SELECT * FROM macro_blackout_windows WHERE tenant_id=? AND market_scope IN (?,'STOCK','ALL') AND starts_at<=? AND ends_at>=? ORDER BY created_at DESC LIMIT 1",(account['tenant_id'],market,now_iso_ev,now_iso_ev)).fetchone()
+            event_catalyst_map={}
+            for ev_r in db.execute('SELECT symbol,impact,title FROM potential_events WHERE tenant_id=? AND market=? AND expires_at>?',(account['tenant_id'],market,now_iso_ev)):
+                sym_ev=ev_r['symbol']
+                prev_ev=event_catalyst_map.get(sym_ev)
+                if prev_ev is None or abs(int(ev_r['impact']))>=abs(prev_ev['impact']):
+                    event_catalyst_map[sym_ev]={'impact':int(ev_r['impact']),'title':ev_r['title']}
             for p in positions:
                 if p['symbol'] not in marks:continue
                 q=marks[p['symbol']];average=p['cost']/p['quantity'];peakrow=db.execute('SELECT peak FROM paper_auto_peaks WHERE account_id=? AND symbol=?',(identity,p['symbol'])).fetchone();peak=max(q['price'],peakrow['peak']if peakrow else average)
                 db.execute('INSERT INTO paper_auto_peaks VALUES(?,?,?) ON CONFLICT(account_id,symbol) DO UPDATE SET peak=excluded.peak',(identity,p['symbol'],peak))
+                exc_prev=db.execute('SELECT best_price,worst_price FROM paper_position_excursions WHERE account_id=? AND symbol=?',(identity,p['symbol'])).fetchone()
+                best_px=max(float(q['price']),float(exc_prev['best_price']) if exc_prev else average)
+                worst_px=min(float(q['price']),float(exc_prev['worst_price']) if exc_prev else average)
+                db.execute('INSERT INTO paper_position_excursions VALUES(?,?,?,?,?,?) ON CONFLICT(account_id,symbol) DO UPDATE SET best_price=excluded.best_price,worst_price=excluded.worst_price,updated_at=excluded.updated_at',(identity,p['symbol'],average,best_px,worst_px,now_iso_ev))
                 gain=q['price']/average-1;peak_gain=peak/average-1;reason=None
+                sym_only=p['symbol'].split(':',1)[-1]
+                cat_ev=event_catalyst_map.get(sym_only) or event_catalyst_map.get('*')
+                if cat_ev and cat_ev['impact']<=-2:
+                    reason=f'🚨 突发重大利空避雷冷血清仓（{cat_ev["title"]} · 影响 {cat_ev["impact"]}）'
                 eff_stop=config['stopLossPct']/100;eff_trail=config['trailingPct']/100;atr_val=None;raw_pos_bars=None
                 if ai_mode in ('ai_fusion','hybrid','topk_rotation','turbo_offense'):
                     ds_bars=db.execute('SELECT bars FROM datasets WHERE tenant_id=? AND symbol=? ORDER BY imported_at DESC LIMIT 1',(account['tenant_id'],p['symbol'])).fetchone()
@@ -887,7 +904,7 @@ class AutoTrader:
                             eff_trail=min(eff_trail*1.35,max(eff_trail*0.65,2.5*atr_val))
                 scale_row=db.execute('SELECT stage FROM paper_scale_outs WHERE account_id=? AND symbol=?',(identity,p['symbol'])).fetchone()
                 scale_stage=scale_row['stage'] if scale_row else 0
-                if gain<=-eff_stop:reason='触发全攻全守冷血止损（阈值 -%.1f%%）'%(eff_stop*100) if ai_mode=='turbo_offense' else ('触发自适应单股止损（阈值 -%.1f%%）'%(eff_stop*100) if atr_val else '触发单股止损')
+                if gain<=-eff_stop:reason=reason or ('触发全攻全守冷血止损（阈值 -%.1f%%）'%(eff_stop*100) if ai_mode=='turbo_offense' else ('触发自适应单股止损（阈值 -%.1f%%）'%(eff_stop*100) if atr_val else '触发单股止损'))
                 elif gain>=config['takeProfitPct']/100:reason='触发单股止盈'
                 elif q['price']/peak-1<=-eff_trail:reason='触发棘轮移动锁利 / ATR 止损（回撤 -%.1f%%）'%(eff_trail*100) if atr_val else '触发移动止盈 / 止损'
                 elif scale_stage>=1 and gain<=0.010:
@@ -945,8 +962,8 @@ class AutoTrader:
                 if replacement and self.fill(db,account,*replacement,config,stamp):
                     count+=1;filled_this_cycle+=1;decisions.append(replacement)
             rt_cost=_round_trip_cost(market,config)
-            eff_reserve_pct=max(config['reservePct'],(1.0-regime_info.get('exposureCap',1.0))*100.0)
-            eff_ai_buy=config.get('aiBuyScore',55)+regime_info.get('scoreBonus',0.0)
+            eff_reserve_pct=min(85.0,max(config['reservePct'],(1.0-regime_info.get('exposureCap',1.0))*100.0)+(15.0 if active_macro else 0.0))
+            eff_ai_buy=config.get('aiBuyScore',55)+regime_info.get('scoreBonus',0.0)+(3.0 if active_macro else 0.0)
             ord_hist=[dict(r) for r in db.execute('SELECT symbol,side,quantity,price,fee FROM paper_orders WHERE account_id=? ORDER BY rowid ASC',(identity,))]
             sizing_info=analyze_paper_orders(ord_hist,account['initial_cash'],aggressive=(ai_mode=='turbo_offense'))['sizing']
             streak_mult=float(sizing_info['multiplier'])
@@ -1001,12 +1018,16 @@ class AutoTrader:
                         sec_bonus=0.006 if (sec_info['leader'] and sec_info['leader']['symbol']==stock['symbol']) else 0.004
                     elif ai_mode=='turbo_offense' and sec_info['heatScore']<=35.0 and sec_info['upRatio']<0.25:
                         sec_bonus=-0.004
-                net_edge=((float(ai_c.get('fusedReturn',0.0))-rt_cost) if ai_c else 0.0)+(bp_c['elasticBonus'] if bp_c else 0.0)+(0.005 if (bp_c and bp_c['isBreakout']) else 0.0)+sec_bonus
-                ordered_candidates.append((net_edge,-idx_c,stock,q_c,ai_c,bp_c,sec_info))
+                cat_c=event_catalyst_map.get(stock['symbol']) or event_catalyst_map.get('*')
+                if cat_c and cat_c['impact']<=-2:
+                    continue
+                cat_bonus=(0.005*cat_c['impact']) if (cat_c and cat_c['impact']>=1) else 0.0
+                net_edge=((float(ai_c.get('fusedReturn',0.0))-rt_cost) if ai_c else 0.0)+(bp_c['elasticBonus'] if bp_c else 0.0)+(0.005 if (bp_c and bp_c['isBreakout']) else 0.0)+sec_bonus+cat_bonus
+                ordered_candidates.append((net_edge,-idx_c,stock,q_c,ai_c,bp_c,sec_info,cat_c))
             if ai_mode in ('ai_fusion','hybrid','turbo_offense'):
                 ordered_candidates.sort(key=lambda item:(item[0],item[1]),reverse=True)
             turbo_regime_boost=float(regime_info.get('turboPosBoost',1.0)) if ai_mode=='turbo_offense' else 1.0
-            for net_edge,_,stock,q,ai_pred,bp_c,sec_info in ordered_candidates:
+            for net_edge,_,stock,q,ai_pred,bp_c,sec_info,cat_c in ordered_candidates:
                 if count>=config['maxDailyTrades']:break
                 symbol=stock['market']+':'+stock['symbol'];held=db.execute('SELECT quantity FROM paper_positions WHERE account_id=? AND symbol=?',(identity,symbol)).fetchone()
                 if held and held['quantity']>0 or any(x[0]==symbol for x in decisions):continue
@@ -1020,11 +1041,14 @@ class AutoTrader:
                     if not report or directional_outlook(json.loads(report['result']),q)['direction']!='up':skip_stats['outlookWeak']+=1;continue
                 if ai_mode in ('ai_fusion','hybrid','turbo_offense'):
                     sec_score_boost=2.5 if (sec_info and sec_info['rank']<=2 and sec_info['heatScore']>=65.0) else 0.0
-                    eff_score=(float(ai_pred.get('score',0)) if ai_pred else 0.0)+sec_score_boost
+                    cat_score_boost=(2.0*cat_c['impact']) if (cat_c and cat_c['impact']>=1) else 0.0
+                    eff_score=(float(ai_pred.get('score',0)) if ai_pred else 0.0)+sec_score_boost+cat_score_boost
                     if not ai_pred or ai_pred.get('direction')!='up' or eff_score<eff_ai_buy:skip_stats['aiFiltered']+=1;continue
                     if ai_mode=='turbo_offense' and bp_c and bp_c['ma10'] and q['price']<bp_c['ma10']*0.995:skip_stats['outlookWeak']+=1;continue
                     size_scale=_conviction_scale(eff_score,turbo=(ai_mode=='turbo_offense'))*turbo_regime_boost
                     sec_tag=f' · 🔥主线[{sec_info["sector"]}#{sec_info["rank"]}]' if sec_score_boost>0 else ''
+                    if cat_score_boost>0:
+                        sec_tag+=f' · 🎉催化[+{cat_c["impact"]}]'
                     if ai_mode=='turbo_offense':
                         buy_reason='⚡ 全攻全守重拳点火（AI %.1f 分%s%s，扣费净预期 %+.2f%%，仓位系数 %.0f%%）'%(ai_pred.get('score',0),' · 放量突破' if (bp_c and bp_c['isBreakout']) else '',sec_tag,net_edge*100,size_scale*100)
                     elif ai_mode=='hybrid':
@@ -1079,9 +1103,19 @@ class AutoTrader:
             if value.get('reused'):
                 db.execute('RELEASE auto_order');return False
             self.event(db,account['id'],'filled',reason,{'symbol':symbol,'side':side,'quantity':quantity,'order':value});db.execute('RELEASE auto_order')
+            fill_px=float(value.get('price') or 0.0)
+            if side=='buy' and fill_px>0:
+                pos_now=db.execute('SELECT quantity,cost FROM paper_positions WHERE account_id=? AND symbol=?',(account['id'],symbol)).fetchone()
+                avg_now=(float(pos_now['cost'])/max(1,int(pos_now['quantity']))) if pos_now else fill_px
+                db.execute('INSERT INTO paper_position_excursions VALUES(?,?,?,?,?,?) ON CONFLICT(account_id,symbol) DO UPDATE SET entry_price=excluded.entry_price,best_price=MAX(best_price,excluded.best_price),worst_price=MIN(worst_price,excluded.worst_price),updated_at=excluded.updated_at',(account['id'],symbol,avg_now,fill_px,fill_px,iso_now()))
             if side=='sell':
                 rem_pos=db.execute('SELECT quantity FROM paper_positions WHERE account_id=? AND symbol=?',(account['id'],symbol)).fetchone()
                 if not rem_pos or rem_pos['quantity']<=0:
+                    exc_r=db.execute('SELECT * FROM paper_position_excursions WHERE account_id=? AND symbol=?',(account['id'],symbol)).fetchone()
+                    if exc_r and float(exc_r['entry_price'])>0 and fill_px>0:
+                        ep=float(exc_r['entry_price']);bp=max(float(exc_r['best_price']),fill_px,ep);wp=min(float(exc_r['worst_price']),fill_px,ep)
+                        db.execute('INSERT INTO trade_excursions_log(tenant_id,venue,account_id,symbol,side,entry_price,exit_price,mfe_pct,mae_pct,realized_pct,closed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(account['tenant_id'],'paper',account['id'],symbol,'LONG',ep,fill_px,round((bp/ep-1.0)*100.0,3),round((wp/ep-1.0)*100.0,3),round((fill_px/ep-1.0)*100.0,3),iso_now()))
+                    db.execute('DELETE FROM paper_position_excursions WHERE account_id=? AND symbol=?',(account['id'],symbol))
                     db.execute('DELETE FROM paper_scale_outs WHERE account_id=? AND symbol=?',(account['id'],symbol))
             if getattr(self.server,'qmt',None) and account['currency']=='CNY':
                 self.server.qmt.mirror_fill_async(account['tenant_id'],account['id'],symbol,side,quantity,value.get('price'),reason)

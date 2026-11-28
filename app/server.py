@@ -423,7 +423,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.server.autopilot.pro_api(self, db, user, path, body)
             if path == '/api/command/overview' and self.command == 'GET':
                 return self.command_overview(db, user)
-            if path.startswith(('/api/alerts/', '/api/risk/', '/api/execution/')):
+            if path.startswith(('/api/alerts/', '/api/risk/', '/api/execution/', '/api/optimize/')):
                 return self.server.risk_ops.api(self, db, user, path, body)
             if path == '/api/performance' and self.command == 'GET':
                 return self.response(200, self.server.timings.summary(user['tenant_id']))
@@ -527,6 +527,9 @@ class Handler(BaseHTTPRequestHandler):
 
         active_twaps = db.execute("SELECT count(*) FROM twap_plans WHERE tenant_id=? AND status IN ('active','paused_slippage')", (tenant,)).fetchone()[0]
         webhook_count = db.execute('SELECT count(*) FROM alert_webhooks WHERE tenant_id=? AND enabled=1', (tenant,)).fetchone()[0]
+        now_cmd = now()
+        active_shields = db.execute('SELECT count(*) FROM macro_blackout_windows WHERE tenant_id=? AND starts_at<=? AND ends_at>=?', (tenant, now_cmd, now_cmd)).fetchone()[0]
+        open_arb_count = db.execute("SELECT count(*) FROM futures_arb_pairs WHERE tenant_id=? AND status='open'", (tenant,)).fetchone()[0]
 
         return self.response(200, {
             'spotAccounts': spot_accounts,
@@ -536,6 +539,8 @@ class Handler(BaseHTTPRequestHandler):
             'qmtActiveMirrors': qmt_active_count,
             'activeTwapPlans': active_twaps,
             'enabledWebhooks': webhook_count,
+            'activeMacroShields': active_shields,
+            'openArbPairs': open_arb_count,
             'marketRegimes': regimes,
             'sectorLeaders': sector_leaders,
             'aiTopLeaders': top_leaders,

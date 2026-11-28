@@ -36,9 +36,10 @@ async function liveEnginePage() {
       '全攻全守顶配体系：BTC 龙头联动闸门 · 负费率轧空/多杀多瀑布狙击 · 8h 资金费引擎 · TWAP 算法拆单减滑点 · MiniQMT/币安双向持仓对账自愈。'
     ) +
     `<div class="tabs" style="margin-bottom:16px">
-      <button type="button" data-live-tab="futures" class="${liveEngineState.tab === 'futures' ? 'selected' : ''}">🔥 币安 U 本位永续合约（轧空雷达 · 7×24h 多空滚仓）</button>
+      <button type="button" data-live-tab="futures" class="${liveEngineState.tab === 'futures' ? 'selected' : ''}">🔥 币安永续合约（L2盘口 · 半凯利 · 7×24h滚仓）</button>
+      <button type="button" data-live-tab="arb" class="${liveEngineState.tab === 'arb' ? 'selected' : ''}">⚖️ 费率收租 & 配对统计套利（横盘提款机）</button>
       <button type="button" data-live-tab="qmt" class="${liveEngineState.tab === 'qmt' ? 'selected' : ''}">🇨🇳 A 股迅投 MiniQMT 实盘与双向对账</button>
-      <button type="button" data-live-tab="twap" class="${liveEngineState.tab === 'twap' ? 'selected' : ''}">⏱️ TWAP 智能算法拆单（防滑点冲击）</button>
+      <button type="button" data-live-tab="twap" class="${liveEngineState.tab === 'twap' ? 'selected' : ''}">⏱️ TWAP 智能算法拆单</button>
     </div>
     <div id="live-engine-body"><div class="loading">正在连接实时引擎…</div></div>`;
 
@@ -47,12 +48,14 @@ async function liveEnginePage() {
       liveEngineState.tab = btn.dataset.liveTab;
       document.querySelectorAll('[data-live-tab]').forEach(b => b.classList.toggle('selected', b.dataset.liveTab === liveEngineState.tab));
       if (liveEngineState.tab === 'futures') renderFuturesTab(token);
+      else if (liveEngineState.tab === 'arb') renderArbTab(token);
       else if (liveEngineState.tab === 'qmt') renderQmtTab(token);
       else renderTwapTab(token);
     };
   });
 
   if (liveEngineState.tab === 'futures') await renderFuturesTab(token);
+  else if (liveEngineState.tab === 'arb') await renderArbTab(token);
   else if (liveEngineState.tab === 'qmt') await renderQmtTab(token);
   else await renderTwapTab(token);
 }
@@ -175,8 +178,9 @@ async function renderFuturesTab(token) {
         ${stat('账户动态总权益', money(acc.equity) + ' USDT', (acc.totalReturnPct >= 0 ? '+' : '') + acc.totalReturnPct.toFixed(2) + '% 累计收益率', acc.totalReturnPct >= 0 ? 'green' : 'red')}
         ${stat('钱包余额 / 可用保证金', money(acc.wallet_balance) + ' / ' + money(acc.availableBalance), '已用保证金 ' + money(acc.usedMargin) + ' U · 累计资金费 ' + ((acc.totalFundingAccrued || 0) >= 0 ? '+' : '') + Number(acc.totalFundingAccrued || 0).toFixed(3) + ' U')}
         ${stat('未实现浮动盈亏', (acc.unrealizedPnl >= 0 ? '+' : '') + money(acc.unrealizedPnl) + ' USDT', acc.positions.length + ' 个活跃合约仓位 · ' + acc.leverage + 'x 杠杆', acc.unrealizedPnl >= 0 ? 'green' : 'red')}
-        ${stat('反马丁火力 & 盈亏比', escape(sz.label), '盈亏比 ' + (ana.profitFactor == null ? '—' : ana.profitFactor) + ' · 多头胜率 ' + (ana.longWinRate == null ? '—' : (ana.longWinRate * 100).toFixed(0) + '%') + ' / 空头胜率 ' + (ana.shortWinRate == null ? '—' : (ana.shortWinRate * 100).toFixed(0) + '%'))}
+        ${stat('半凯利火力 & 盈亏比', escape(sz.label), 'Half-Kelly ' + (sz.halfKellyPct ?? '—') + '% · 盈亏比 ' + (ana.profitFactor == null ? '—' : ana.profitFactor) + ' · MFE ' + (ana.tradeDoctor?.avgMfePct == null ? '—' : '+' + ana.tradeDoctor.avgMfePct + '%'))}
       </div>
+      ${ana.tradeDoctor?.sampleCount ? `<div class="notice" style="margin-top:8px"><strong>🩺 MFE/MAE 交易医生极值复盘（${ana.tradeDoctor.sampleCount} 笔平仓）：</strong>${escape(ana.tradeDoctor.diagnosis)}</div>` : ''}
 
       <section class="panel">
         <div class="panel-head">
@@ -208,6 +212,12 @@ async function renderFuturesTab(token) {
             <div class="field"><label for="fa-short">双向多空权限</label>
               <select id="fa-short"><option value="1" ${acc.config.allowShort ? 'selected' : ''}>多空全开（暴涨做多 + 暴跌做空）</option><option value="0" ${!acc.config.allowShort ? 'selected' : ''}>仅做多</option></select>
               <small class="mode-inline-note">多空全开可在瀑布暴跌行情中自动反手做空获利；强牛单边市可切为仅做多。</small>
+            </div>
+            <div class="field"><label for="fa-voltarget">ATR 波动率恒定动态杠杆</label>
+              <select id="fa-voltarget"><option value="1" ${acc.config.volTargetEnabled !== false ? 'selected' : ''}>开启（低波龙头自动稳杠，高波妖币自动降杠锁死 1R 风险）</option><option value="0" ${acc.config.volTargetEnabled === false ? 'selected' : ''}>关闭（所有币种固定同一杠杆）</option></select>
+            </div>
+            <div class="field"><label for="fa-execstyle">报单手续费优化模式</label>
+              <select id="fa-execstyle"><option value="maker_priority" ${acc.config.executionStyle === 'maker_priority' ? 'selected' : ''}>Post-Only 挂单优先（Maker 1.5bps 省60%+手续费）</option><option value="taker_instant" ${acc.config.executionStyle !== 'maker_priority' ? 'selected' : ''}>市价闪电吃单（Taker 4.0bps 零延迟成交）</option></select>
             </div>
             ${isMainnet ? field('fa-confirm', '实盘解锁口令（输入 CONFIRM）', '', 'text', 'placeholder="实盘开启必须填 CONFIRM"') : ''}
           </div>
@@ -315,7 +325,7 @@ async function renderFuturesTab(token) {
                 <td>${(Number(r.fundingRate || 0) * 100).toFixed(4)}%</td>
                 <td>
                   <span class="mono">大户 ${fl.topPositionRatio ?? '—'} · 吃单 <b class="${(fl.takerBuySellRatio || 1) >= 1.08 ? 'green' : ((fl.takerBuySellRatio || 1) <= 0.92 ? 'red' : '')}">${fl.takerBuySellRatio ?? '—'}</b></span>
-                  <div class="mini-label">OI 持仓变化 ${fl.oiChangePct == null ? '—' : ((fl.oiChangePct >= 0 ? '+' : '') + fl.oiChangePct + '%')}</div>
+                  <div class="mini-label">OI ${fl.oiChangePct == null ? '—' : ((fl.oiChangePct >= 0 ? '+' : '') + fl.oiChangePct + '%')} · L2 OBI <b class="${((s.obi?.obi) || 0) >= 0.18 ? 'green' : (((s.obi?.obi) || 0) <= -0.18 ? 'red' : '')}">${s.obi?.obi == null ? '—' : ((s.obi.obi >= 0 ? '+' : '') + s.obi.obi)}</b></div>
                 </td>
                 <td>
                   <span class="badge ${dirCls}">${dirTxt} · ${s.score ?? 50}</span>
@@ -357,8 +367,12 @@ async function renderFuturesTab(token) {
           ${field('fbt-roe', '单笔冷血止损 ROE（%）', 6, 'number', 'min="2" max="25" step="0.5" required')}
         </div>
         <div class="error" id="fbt-err"></div>
-        <button class="primary" type="submit">▷ 运行合约多空杠杆回测</button>
+        <div class="toolbar">
+          <button class="primary" type="submit">▷ 运行合约多空杠杆回测</button>
+          <button type="button" id="fbt-wf-btn">🧬 Walk-Forward 70/30 参数自进化寻优</button>
+        </div>
       </form>
+      <div id="f-wf-result" style="margin-top:10px"></div>
       <div id="f-bt-result" style="margin-top:16px"></div>
     </section>
 
@@ -430,6 +444,42 @@ async function renderFuturesTab(token) {
     renderFuturesTab(token);
   };
   $('#f-radar-refresh').onclick = () => renderFuturesTab(token);
+  if ($('#fbt-wf-btn')) {
+    $('#fbt-wf-btn').onclick = async () => {
+      const btn = $('#fbt-wf-btn');
+      const box = $('#f-wf-result');
+      btn.disabled = true;
+      btn.textContent = '正在 70% 训练 / 30% 盲测网格寻优…';
+      try {
+        const wf = await api('/api/optimize/walk-forward', 'POST', {
+          venue: 'futures',
+          symbol: $('#fbt-sym').value,
+          interval: $('#fbt-iv').value,
+          leverage: Number($('#fbt-lev').value),
+        });
+        const rec = wf.recommended || {};
+        const p = rec.params || {};
+        box.innerHTML = `<div class="notice ${wf.overfitStatus === 'HEALTHY' ? '' : 'warn'}">
+          <strong>🧬 Walk-Forward 自进化最优参数（状态：${escape(wf.overfitStatus)} · 样本外 ${wf.outOfSampleBars} 根盲测）</strong><br>
+          推荐参数：点火分 <code>${p.entryScore}</code> · 硬止损 ROE <code>${p.stopLossRoePct}%</code> · ATR 斩仓 <code>${p.atrStopMult}x</code> · 棘轮移动 <code>${p.trailingMult}x</code><br>
+          样本内收益 <b>${rec.inSampleReturnPct}%</b> (回撤 ${rec.inSampleDrawdownPct}%) → 样本外盲测收益 <b class="${rec.outOfSampleReturnPct >= 0 ? 'green' : 'red'}">${rec.outOfSampleReturnPct}%</b> (回撤 ${rec.outOfSampleDrawdownPct}%)
+          ${acc ? `<button type="button" id="f-wf-apply" style="margin-left:10px">⚡ 一键写入当前合约账户 (${escape(acc.name)})</button>` : ''}
+        </div>`;
+        if ($('#f-wf-apply') && acc) {
+          $('#f-wf-apply').onclick = async () => {
+            await api('/api/optimize/apply', 'POST', { venue: 'futures', accountId: acc.id, params: p });
+            toast('⚡ 最优参数已同步写入当前合约账户！');
+            await renderFuturesTab(token);
+          };
+        }
+      } catch (err) {
+        if (box) box.innerHTML = `<div class="error">${escape(err.message)}</div>`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '🧬 Walk-Forward 70/30 参数自进化寻优';
+      }
+    };
+  }
   if ($('#f-bt-form')) {
     $('#f-bt-form').onsubmit = async e => {
       e.preventDefault();
@@ -512,6 +562,8 @@ async function renderFuturesTab(token) {
       scaleOutEnabled: $('#fa-scaleout').value === '1',
       pyramidEnabled: $('#fa-pyramid').value === '1',
       allowShort: $('#fa-short').value === '1',
+      volTargetEnabled: $('#fa-voltarget') ? $('#fa-voltarget').value === '1' : true,
+      executionStyle: $('#fa-execstyle') ? $('#fa-execstyle').value : 'taker_instant',
     });
     const sendAuto = async enabled => {
       try {
@@ -1034,6 +1086,166 @@ async function renderTwapTab(token) {
       await api(`/api/execution/twap/${encodeURIComponent(btn.dataset.twCancel)}/cancel`, 'POST', {});
       toast('已终止剩余未执行的 TWAP 子单');
       await renderTwapTab(token);
+    };
+  });
+}
+
+async function renderArbTab(token) {
+  const host = $('#live-engine-body');
+  if (!host) return;
+  let arbData, accRes;
+  try {
+    [arbData, accRes] = await Promise.all([
+      api('/api/futures/arbitrage?interval=1h'),
+      api('/api/futures/accounts'),
+    ]);
+    if (token !== state.pageToken || liveEngineState.tab !== 'arb' || !$('#live-engine-body')) return;
+    liveEngineState.fAccounts = accRes.accounts || [];
+    if (!liveEngineState.selectedAccountId || !liveEngineState.fAccounts.some(a => a.id === liveEngineState.selectedAccountId)) {
+      liveEngineState.selectedAccountId = liveEngineState.fAccounts[0]?.id || null;
+    }
+  } catch (e) {
+    host.innerHTML = empty('加载费率收租与配对统计套利引擎失败：' + e.message);
+    return;
+  }
+
+  const acc = liveEngineState.fAccounts.find(a => a.id === liveEngineState.selectedAccountId) || null;
+  const carry = arbData.carryOpportunities || [];
+  const pairs = arbData.pairOpportunities || [];
+  const openArbs = arbData.openArbPairs || [];
+
+  host.innerHTML = `
+    <div class="notice">
+      <strong>⚖️ 全天候市场中性引擎（Delta-Neutral Carry + Cointegrated Pairs）</strong><br>
+      单边暴涨暴跌靠「全攻全守」重拳吃波段；遇到垃圾震荡横盘期，用<strong>双腿一多一空对冲</strong>剥离大盘涨跌 Beta 风险——既能稳吃高溢价合约每 8 小时一次的<strong>正向资金费率收租</strong>，又能在强协整币对价差偏离 <code>|Z-Score| ≥ 1.8</code> 时双向吃均值回归利润（默认启用 Post-Only Maker 低费率建仓）。
+    </div>
+    <section class="panel">
+      <div class="panel-head"><h2>套利执行目标账户 & 投入保证金</h2><button type="button" id="arb-refresh">↻ 刷新套利雷达</button></div>
+      ${liveEngineState.fAccounts.length ? `
+        <div class="form-grid">
+          <div class="field"><label for="arb-acc">选择合约账户</label>
+            <select id="arb-acc">${liveEngineState.fAccounts.map(a => `<option value="${escape(a.id)}" ${a.id === acc?.id ? 'selected' : ''}>${escape(a.name)} (${a.mode.toUpperCase()} · 可用 ${money(a.availableBalance)} U)</option>`).join('')}</select>
+          </div>
+          ${field('arb-margin', '双腿合计投入保证金（USDT，A/B 腿各占 50%）', 1000, 'number', 'min="20" step="50" required')}
+          ${field('arb-lev', '对冲杠杆倍数（推荐 2x–5x 极低强平风险）', 3, 'number', 'min="1" max="20" step="1" required')}
+          ${acc?.mode === 'mainnet' ? field('arb-confirm', '实盘口令（必填 CONFIRM）', '', 'text', 'placeholder="CONFIRM"') : ''}
+        </div>
+      ` : '<p class="sub">请先在「币安永续合约」标签页创建一个合约账户（支持零门槛本机仿真）。</p>'}
+    </section>
+
+    <div class="grid">
+      <section class="panel">
+        <div class="panel-head"><h2>💰 资金费率无风险/中性收租榜（8h 结算）</h2><span class="pill">做空高正费率 + 做多低费率对冲</span></div>
+        ${carry.length ? `
+          <div class="table-scroll">
+            <table>
+              <thead><tr><th>A 腿（收租主力）</th><th>B 腿（Beta 对冲）</th><th>净 8h 费率差</th><th>折算年化收租</th><th>一键建仓</th></tr></thead>
+              <tbody>
+                ${carry.map((c, idx) => `<tr>
+                  <td><strong>${escape(c.legASymbol)}</strong> <span class="badge ${c.legASide === 'LONG' ? 'confirmed' : 'failed'}">${c.legASide}</span><div class="mini-label">费率 ${c.legAFundingPct}%</div></td>
+                  <td><strong>${escape(c.legBSymbol)}</strong> <span class="badge ${c.legBSide === 'LONG' ? 'confirmed' : 'failed'}">${c.legBSide}</span><div class="mini-label">费率 ${c.legBFundingPct}%</div></td>
+                  <td class="green">+${c.net8hYieldPct}%</td>
+                  <td class="green"><strong>+${c.annualizedYieldPct}% APR</strong></td>
+                  <td>${acc ? `<button type="button" data-arb-carry="${idx}">⚖️ 双腿收租</button>` : '—'}</td>
+                </tr>`).join('')}
+              </tbody>
+            </table>
+          </div>
+        ` : empty('当前全市场资金费率较平缓（净年化低于 8%），暂无高溢价收租窗口。')}
+      </section>
+
+      <section class="panel">
+        <div class="panel-head"><h2>📐 协整多空配对统计套利雷达（1h 均值回归）</h2><span class="pill">|Z| ≥ 1.8 触发配对狙击</span></div>
+        ${pairs.length ? `
+          <div class="table-scroll">
+            <table>
+              <thead><tr><th>协整币对 (A / B)</th><th>相关系数 / Beta</th><th>价差 Z-Score</th><th>半衰期</th><th>套利方向</th><th>一键套利</th></tr></thead>
+              <tbody>
+                ${pairs.map((p, idx) => `<tr>
+                  <td><strong>${escape(p.pair)}</strong></td>
+                  <td class="mono">r=${p.correlation} · β=${p.hedgeBeta}</td>
+                  <td class="${Math.abs(p.zScore) >= 1.8 ? 'green' : ''}"><strong>${p.zScore >= 0 ? '+' : ''}${p.zScore} σ</strong></td>
+                  <td>${p.halfLifeBars} 根</td>
+                  <td><span class="badge ${p.signal !== 'NEUTRAL' ? 'confirmed' : 'pending'}">${p.signal === 'SHORT_A_LONG_B' ? '空A / 多B' : (p.signal === 'LONG_A_SHORT_B' ? '多A / 空B' : '价差均衡')}</span></td>
+                  <td>${acc ? `<button type="button" data-arb-pair="${idx}">⚡ 双腿开仓</button>` : '—'}</td>
+                </tr>`).join('')}
+              </tbody>
+            </table>
+          </div>
+        ` : empty('正在计算协整配对价差…')}
+      </section>
+    </div>
+
+    <section class="panel" style="margin-top:14px">
+      <div class="panel-head"><h2>当前持有的中性对冲套利组合（${openArbs.length}）</h2></div>
+      ${openArbs.length ? `
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>策略类型</th><th>A 腿</th><th>B 腿</th><th>合计保证金 / 杠杆</th><th>入场 Z-Score</th><th>开仓时间</th><th>操作</th></tr></thead>
+            <tbody>
+              ${openArbs.map(oa => `<tr>
+                <td><strong>${escape(oa.strategy_type)}</strong></td>
+                <td>${escape(oa.leg_a_symbol)} (${escape(oa.leg_a_side)})</td>
+                <td>${escape(oa.leg_b_symbol)} (${escape(oa.leg_b_side)})</td>
+                <td>${money(oa.margin_usdt)} U · ${oa.leverage}x</td>
+                <td>${oa.entry_zscore ?? '—'}</td>
+                <td>${escape(new Date(oa.opened_at).toLocaleString('zh-CN'))}</td>
+                <td><button type="button" data-arb-close="${escape(oa.id)}" data-arb-acc="${escape(oa.account_id)}">双腿平仓落袋</button></td>
+              </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+      ` : empty('当前暂无运行中的双腿套利组合。')}
+    </section>
+  `;
+
+  $('#arb-refresh').onclick = () => renderArbTab(token);
+  if ($('#arb-acc')) {
+    $('#arb-acc').onchange = e => {
+      liveEngineState.selectedAccountId = e.target.value;
+      renderArbTab(token);
+    };
+  }
+  const openArb = async payload => {
+    if (!acc) return;
+    try {
+      await api(`/api/futures/accounts/${acc.id}/arbitrage`, 'POST', {
+        ...payload,
+        marginUsdt: Number($('#arb-margin').value || 1000),
+        leverage: Number($('#arb-lev').value || 3),
+        confirm: $('#arb-confirm')?.value?.trim() || undefined,
+      });
+      toast('⚖️ 双腿市场中性对冲仓位已原子化建仓！');
+      await renderArbTab(token);
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+  document.querySelectorAll('[data-arb-carry]').forEach(btn => {
+    btn.onclick = () => {
+      const c = carry[Number(btn.dataset.arbCarry)];
+      openArb({ strategyType: 'funding_carry', legASymbol: c.legASymbol, legASide: c.legASide, legBSymbol: c.legBSymbol, legBSide: c.legBSide, note: c.summary });
+    };
+  });
+  document.querySelectorAll('[data-arb-pair]').forEach(btn => {
+    btn.onclick = () => {
+      const p = pairs[Number(btn.dataset.arbPair)];
+      const sA = p.legASide !== 'NONE' ? p.legASide : (p.zScore >= 0 ? 'SHORT' : 'LONG');
+      const sB = sA === 'SHORT' ? 'LONG' : 'SHORT';
+      openArb({ strategyType: 'stat_arb', legASymbol: p.legASymbol, legASide: sA, legBSymbol: p.legBSymbol, legBSide: sB, entryZscore: p.zScore, note: p.pair });
+    };
+  });
+  document.querySelectorAll('[data-arb-close]').forEach(btn => {
+    btn.onclick = async () => {
+      try {
+        await api(`/api/futures/accounts/${btn.dataset.arbAcc}/arbitrage/${encodeURIComponent(btn.dataset.arbClose)}/close`, 'POST', {
+          confirm: $('#arb-confirm')?.value?.trim() || undefined,
+        });
+        toast('⚖️ 套利双腿已同步平仓落袋！');
+        await renderArbTab(token);
+      } catch (err) {
+        toast(err.message);
+      }
     };
   });
 }

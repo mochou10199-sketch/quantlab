@@ -58,10 +58,13 @@ FUTURES_DEFAULTS = {
     'pyramidEnabled': True,
     'scaleOutEnabled': True,
     'allowShort': True,
+    'volTargetEnabled': True,
+    'executionStyle': 'taker_instant',
     'maxDrawdownPct': 22.0,
     'dailyLossPct': 10.0,
     'intervalSeconds': 15,
     'takerFeeBps': 4.0,
+    'makerFeeBps': 1.5,
 }
 
 FUTURES_LIMITS = {
@@ -76,7 +79,27 @@ FUTURES_LIMITS = {
     'dailyLossPct': (2.0, 30.0),
     'intervalSeconds': (10, 600),
     'takerFeeBps': (0.0, 30.0),
+    'makerFeeBps': (0.0, 20.0),
 }
+
+STAT_ARB_UNIVERSE = [
+    ('BTCUSDT', 'ETHUSDT'),
+    ('SOLUSDT', 'SUIUSDT'),
+    ('AVAXUSDT', 'LINKUSDT'),
+    ('DOGEUSDT', '1000PEPEUSDT'),
+    ('BNBUSDT', 'ETHUSDT'),
+    ('AAVEUSDT', 'LINKUSDT'),
+]
+
+
+def compute_vol_targeted_leverage(base_leverage, atr_pct, target_atr=0.012, max_cap=50):
+    """Normalize per-contract leverage by real-time ATR% so 1-ATR ROE risk stays constant across majors & memes."""
+    base = max(1, int(base_leverage or 5))
+    if not atr_pct or atr_pct <= 0:
+        return min(max_cap, base)
+    raw = base * (float(target_atr) / max(0.0035, float(atr_pct)))
+    upper = min(max_cap, max(base, int(round(base * 1.5))))
+    return max(1, min(upper, int(round(raw))))
 
 
 def iso_now():
@@ -118,8 +141,8 @@ def _ema(values, span):
     return out
 
 
-def evaluate_futures_bars(symbol, bars, funding_rate=0.0, flow=None, ai_pred=None, htf_trend=None):
-    """Strictly causal bidirectional (LONG / SHORT) evaluator fusing price, 4h MTF, whale flow, OI & Kronos AI."""
+def evaluate_futures_bars(symbol, bars, funding_rate=0.0, flow=None, ai_pred=None, htf_trend=None, obi_info=None):
+    """Strictly causal bidirectional (LONG / SHORT) evaluator fusing price, 4h MTF, whale flow, L2 OBI & Kronos AI."""
     if not bars or len(bars) < 35:
         return {
             'symbol': symbol,
@@ -276,6 +299,17 @@ def evaluate_futures_bars(symbol, bars, funding_rate=0.0, flow=None, ai_pred=Non
         long_pts -= 5.0
         reasons.append('4h大趋势空头共振')
 
+    # L2 Order Book Microstructure Imbalance (OBI Bid/Ask Walls)
+    obi_val = (obi_info or {}).get('obi')
+    if obi_val is not None:
+        obi_f = float(obi_val)
+        if obi_f >= 0.20:
+            long_pts += 4.5
+            reasons.append(f'L2买墙托底(OBI {obi_f:+.2f})')
+        elif obi_f <= -0.20:
+            short_pts += 4.5
+            reasons.append(f'L2卖墙压制(OBI {obi_f:+.2f})')
+
     if long_pts >= short_pts and long_pts >= 56.0:
         direction = 'LONG'
         score = min(99.0, round(long_pts, 1))
@@ -306,11 +340,129 @@ def evaluate_futures_bars(symbol, bars, funding_rate=0.0, flow=None, ai_pred=Non
         'ret3Pct': round(ret3 * 100.0, 2),
         'ret12Pct': round(ret12 * 100.0, 2),
         'flow': flow or {},
+        'obi': obi_info or {},
         'htfTrend': htf_trend,
         'squeezeType': squeeze_type,
         'fundingRate': round(float(funding_rate or 0.0), 6),
         'aiFusedReturn': ai_pred.get('fusedReturn') if isinstance(ai_pred, dict) else None,
         'reason': ' · '.join(reasons),
+    }
+
+
+def scan_funding_carry(live_map):
+    """Scan Delta-Neutral Funding Rate Harvest opportunities (Short high-positive-funding / Long low-funding hedge)."""
+    if not live_map:
+        return []
+    items = [v for v in live_map.values() if isinstance(v, dict) and v.get('markPrice', 0) > 0]
+    if len(items) < 2:
+        return []
+    majors = [live_map[m] for m in ('BTCUSDT', 'ETHUSDT', 'BNBUSDT') if m in live_map and live_map[m].get('markPrice', 0) > 0]
+    hedge_pool = majors or items
+    out = []
+    for it in items:
+        sym = it['symbol']
+        fr = float(it.get('fundingRate') or 0.0)
+        if fr >= 0.00010:
+            hedge = min((h for h in hedge_pool if h['symbol'] != sym), key=lambda x: float(x.get('fundingRate') or 0.0), default=None)
+            if not hedge:
+                continue
+            net_8h = fr - float(hedge.get('fundingRate') or 0.0)
+            ann_pct = net_8h * 3.0 * 365.0 * 100.0
+            if ann_pct >= 8.0:
+                out.append({
+                    'strategyType': 'funding_carry',
+                    'legASymbol': sym,
+                    'legASide': 'SHORT',
+                    'legAFundingPct': round(fr * 100.0, 4),
+                    'legBSymbol': hedge['symbol'],
+                    'legBSide': 'LONG',
+                    'legBFundingPct': round(float(hedge.get('fundingRate') or 0.0) * 100.0, 4),
+                    'net8hYieldPct': round(net_8h * 100.0, 4),
+                    'annualizedYieldPct': round(ann_pct, 2),
+                    'summary': f'做空高费率 {sym} (+{fr*100:.4f}%/8h) + 对冲做多 {hedge["symbol"]} → 净年化收租 +{ann_pct:.1f}%',
+                })
+        elif fr <= -0.00015:
+            hedge = max((h for h in hedge_pool if h['symbol'] != sym), key=lambda x: float(x.get('fundingRate') or 0.0), default=None)
+            if not hedge:
+                continue
+            net_8h = float(hedge.get('fundingRate') or 0.0) - fr
+            ann_pct = net_8h * 3.0 * 365.0 * 100.0
+            if ann_pct >= 10.0:
+                out.append({
+                    'strategyType': 'funding_carry',
+                    'legASymbol': sym,
+                    'legASide': 'LONG',
+                    'legAFundingPct': round(fr * 100.0, 4),
+                    'legBSymbol': hedge['symbol'],
+                    'legBSide': 'SHORT',
+                    'legBFundingPct': round(float(hedge.get('fundingRate') or 0.0) * 100.0, 4),
+                    'net8hYieldPct': round(net_8h * 100.0, 4),
+                    'annualizedYieldPct': round(ann_pct, 2),
+                    'summary': f'做多负费率 {sym} ({fr*100:.4f}%/8h) + 对冲做空 {hedge["symbol"]} → 净年化收租 +{ann_pct:.1f}%',
+                })
+    out.sort(key=lambda x: x['annualizedYieldPct'], reverse=True)
+    return out[:8]
+
+
+def evaluate_pair_cointegration(sym_a, bars_a, sym_b, bars_b):
+    """Strictly causal log-price OLS spread, correlation, half-life & Z-score evaluator for Statistical Arbitrage."""
+    map_a = {b['date'][:16]: float(b['close']) for b in (bars_a or []) if float(b.get('close') or 0) > 0}
+    map_b = {b['date'][:16]: float(b['close']) for b in (bars_b or []) if float(b.get('close') or 0) > 0}
+    common = sorted(set(map_a.keys()) & set(map_b.keys()))[-60:]
+    if len(common) < 30:
+        return None
+    xs = [math.log(map_a[d]) for d in common]
+    ys = [math.log(map_b[d]) for d in common]
+    mx = sum(xs) / len(xs)
+    my = sum(ys) / len(ys)
+    vx = sum((x - mx) ** 2 for x in xs)
+    vy = sum((y - my) ** 2 for y in ys)
+    if vx <= 1e-12 or vy <= 1e-12:
+        return None
+    cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    corr = cov / math.sqrt(vx * vy)
+    beta = cov / vy
+    alpha = mx - beta * my
+    spread = [x - alpha - beta * y for x, y in zip(xs, ys)]
+    s_mean = sum(spread) / len(spread)
+    s_std = math.sqrt(sum((s - s_mean) ** 2 for s in spread) / max(1, len(spread)))
+    if s_std <= 1e-9:
+        return None
+    z_now = (spread[-1] - s_mean) / s_std
+
+    # Estimate AR(1) mean-reversion half-life: ds_t = lambda * s_{t-1}
+    s_lag = spread[:-1]
+    ds = [spread[i] - spread[i - 1] for i in range(1, len(spread))]
+    m_lag = sum(s_lag) / len(s_lag)
+    v_lag = sum((v - m_lag) ** 2 for v in s_lag)
+    lam = sum((s_lag[i] - m_lag) * ds[i] for i in range(len(ds))) / max(1e-12, v_lag)
+    half_life = round(-math.log(2.0) / lam, 1) if -0.95 < lam < -0.01 else 24.0
+
+    signal = 'NEUTRAL'
+    leg_a_side = 'NONE'
+    leg_b_side = 'NONE'
+    if corr >= 0.55 and z_now >= 1.8:
+        signal = 'SHORT_A_LONG_B'
+        leg_a_side = 'SHORT'
+        leg_b_side = 'LONG'
+    elif corr >= 0.55 and z_now <= -1.8:
+        signal = 'LONG_A_SHORT_B'
+        leg_a_side = 'LONG'
+        leg_b_side = 'SHORT'
+
+    return {
+        'pair': f'{sym_a}/{sym_b}',
+        'legASymbol': sym_a,
+        'legBSymbol': sym_b,
+        'legASide': leg_a_side,
+        'legBSide': leg_b_side,
+        'signal': signal,
+        'zScore': round(z_now, 2),
+        'correlation': round(corr, 3),
+        'hedgeBeta': round(beta, 3),
+        'halfLifeBars': min(99.0, max(1.0, half_life)),
+        'priceA': round(math.exp(xs[-1]), 6),
+        'priceB': round(math.exp(ys[-1]), 6),
     }
 
 
@@ -665,6 +817,43 @@ class BinanceFuturesClient:
         url = f'{base}{path}?{encoded}&signature={sig}'
         return self._http_json(url, method=method, headers={'X-MBX-APIKEY': api_key}, timeout=8.0)
 
+    def orderbook_obi(self, symbol, limit=20, cache_ttl=5.0):
+        """Fetch L2 Order Book top-N depth and compute Bid/Ask Order Book Imbalance (OBI) & liquidity walls."""
+        key = ('obi', symbol, limit)
+        now_m = time.monotonic()
+        with self._lock:
+            cached = self._flow_cache.get(key)
+            if cached and now_m - cached[0] < cache_ttl:
+                return cached[1]
+        qs = urllib.parse.urlencode({'symbol': symbol, 'limit': limit})
+        try:
+            depth = self._http_json(f'{MAINNET_BASE}/fapi/v1/depth?{qs}', timeout=2.5)
+            bids = [(float(p), float(q)) for p, q in (depth.get('bids') or []) if float(q) > 0]
+            asks = [(float(p), float(q)) for p, q in (depth.get('asks') or []) if float(q) > 0]
+            if not bids or not asks:
+                return {}
+            bid_notional = sum(p * q for p, q in bids)
+            ask_notional = sum(p * q for p, q in asks)
+            obi = (bid_notional - ask_notional) / max(1e-9, bid_notional + ask_notional)
+            best_bid, best_ask = bids[0][0], asks[0][0]
+            mid = 0.5 * (best_bid + best_ask)
+            spread_bps = ((best_ask - best_bid) / max(1e-9, mid)) * 10000.0
+            bid_wall = max(bids, key=lambda x: x[0] * x[1])[0]
+            ask_wall = max(asks, key=lambda x: x[0] * x[1])[0]
+            res = {
+                'obi': round(obi, 3),
+                'bestBid': best_bid,
+                'bestAsk': best_ask,
+                'spreadBps': round(spread_bps, 2),
+                'bidWallPrice': bid_wall,
+                'askWallPrice': ask_wall,
+            }
+            with self._lock:
+                self._flow_cache[key] = (now_m, res)
+            return res
+        except Exception:
+            return {}
+
 
 class FuturesService:
     def __init__(self, server, error_cls):
@@ -763,7 +952,21 @@ class FuturesService:
                 (acc['id'],),
             )
         ]
-        analytics = analyze_futures_orders(all_chron, acc['initial_balance'])
+        excursion_rows = [
+            dict(r)
+            for r in db.execute(
+                "SELECT symbol,side,mfe_pct,mae_pct,realized_pct,closed_at FROM trade_excursions_log WHERE account_id=? AND venue='futures' ORDER BY id DESC LIMIT 40",
+                (acc['id'],),
+            )
+        ]
+        analytics = analyze_futures_orders(all_chron, acc['initial_balance'], excursions=excursion_rows)
+        arb_pairs = [
+            dict(r)
+            for r in db.execute(
+                'SELECT id,strategy_type,leg_a_symbol,leg_a_side,leg_b_symbol,leg_b_side,margin_usdt,leverage,entry_zscore,target_zscore,stop_zscore,status,note,opened_at,closed_at FROM futures_arb_pairs WHERE account_id=? ORDER BY opened_at DESC LIMIT 20',
+                (acc['id'],),
+            )
+        ]
         cond_orders = [
             dict(r)
             for r in db.execute(
@@ -788,6 +991,7 @@ class FuturesService:
             positions=positions,
             orders=orders_desc[:60],
             conditionalOrders=cond_orders,
+            arbPairs=arb_pairs,
             analytics=analytics,
             events=events,
         )
@@ -945,7 +1149,7 @@ class FuturesService:
             'checkedAt': iso_now(),
         }
 
-    def execute_order(self, db, tenant, account_row, symbol, action, margin_usdt=None, leverage=None, reason='手动合约委托', confirm=None):
+    def execute_order(self, db, tenant, account_row, symbol, action, margin_usdt=None, leverage=None, reason='手动合约委托', confirm=None, execution_style=None):
         """Execute OPEN_LONG, OPEN_SHORT, ADD_LONG, ADD_SHORT, REDUCE_HALF, REVERSE, LOCK_BREAKEVEN, or CLOSE."""
         if symbol not in FUTURES_UNIVERSE:
             raise self.error(400, f'不支持的合约标的：{symbol}')
@@ -962,7 +1166,9 @@ class FuturesService:
         cfg = {**FUTURES_DEFAULTS, **json.loads(account_row['config_json'] or '{}')}
         lev = int(leverage or account_row['leverage'] or 5)
         lev = max(1, min(50, lev))
-        fee_rate = float(cfg.get('takerFeeBps', 4.0)) / 10000.0
+        exec_style = str(execution_style or cfg.get('executionStyle') or 'taker_instant')
+        use_maker = (exec_style == 'maker_priority') and action in ('OPEN_LONG', 'OPEN_SHORT', 'ADD_LONG', 'ADD_SHORT')
+        fee_rate = float(cfg.get('makerFeeBps', 1.5) if use_maker else cfg.get('takerFeeBps', 4.0)) / 10000.0
 
         pos = db.execute('SELECT * FROM futures_positions WHERE account_id=? AND symbol=?', (account_row['id'], symbol)).fetchone()
 
@@ -1030,6 +1236,25 @@ class FuturesService:
                     (rem_qty, rem_margin, iso_now(), account_row['id'], symbol),
                 )
             else:
+                entry_p = float(pos['entry_price'])
+                best_p = float(pos['peak_price'] if pos['peak_price'] is not None else fill_price)
+                worst_p = float(pos['worst_price'] if pos['worst_price'] is not None else entry_p)
+                if pos['side'] == 'LONG':
+                    best_p = max(best_p, fill_price, entry_p)
+                    worst_p = min(worst_p, fill_price, entry_p)
+                    mfe_pct = (best_p / max(1e-9, entry_p) - 1.0) * 100.0
+                    mae_pct = (worst_p / max(1e-9, entry_p) - 1.0) * 100.0
+                    real_pct = (fill_price / max(1e-9, entry_p) - 1.0) * 100.0
+                else:
+                    best_p = min(best_p, fill_price, entry_p)
+                    worst_p = max(worst_p, fill_price, entry_p)
+                    mfe_pct = (entry_p / max(1e-9, best_p) - 1.0) * 100.0
+                    mae_pct = (entry_p / max(1e-9, worst_p) - 1.0) * 100.0
+                    real_pct = (entry_p / max(1e-9, fill_price) - 1.0) * 100.0
+                db.execute(
+                    'INSERT INTO trade_excursions_log(tenant_id,venue,account_id,symbol,side,entry_price,exit_price,mfe_pct,mae_pct,realized_pct,closed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                    (tenant, 'futures', account_row['id'], symbol, pos['side'], entry_p, fill_price, round(mfe_pct, 3), round(mae_pct, 3), round(real_pct, 3), iso_now()),
+                )
                 db.execute('DELETE FROM futures_positions WHERE account_id=? AND symbol=?', (account_row['id'], symbol))
             oid = 'ford_' + uuid.uuid4().hex
             db.execute(
@@ -1054,7 +1279,10 @@ class FuturesService:
         if alloc_margin < 5.0:
             raise self.error(409, '可用保证金不足（扣除保留保证金缓冲后低于 5 USDT）')
 
-        fill_price = round(mark_price * (1.0003 if order_side == 'BUY' else 0.9997), spec['priceDec'])
+        if use_maker:
+            fill_price = round(mark_price * (0.9999 if order_side == 'BUY' else 1.0001), spec['priceDec'])
+        else:
+            fill_price = round(mark_price * (1.0003 if order_side == 'BUY' else 0.9997), spec['priceDec'])
         qty = round_step((alloc_margin * lev) / fill_price, spec['qtyStep'])
         if qty < spec['minQty']:
             raise self.error(409, f'折算下单数量 {qty} 小于 {symbol} 最小委托量 {spec["minQty"]}')
@@ -1065,11 +1293,22 @@ class FuturesService:
                 self.client.signed_request('POST', '/fapi/v1/leverage', {'symbol': symbol, 'leverage': lev}, cred_cfg['apiKey'], cred_cfg['secretKey'], testnet=(mode == 'testnet'))
             except Exception:
                 pass
-            resp = self.client.signed_request(
-                'POST', '/fapi/v1/order',
-                {'symbol': symbol, 'side': order_side, 'type': 'MARKET', 'quantity': qty, 'newClientOrderId': client_oid},
-                cred_cfg['apiKey'], cred_cfg['secretKey'], testnet=(mode == 'testnet'),
-            )
+            resp = None
+            if use_maker:
+                try:
+                    resp = self.client.signed_request(
+                        'POST', '/fapi/v1/order',
+                        {'symbol': symbol, 'side': order_side, 'type': 'LIMIT', 'timeInForce': 'GTX', 'price': fill_price, 'quantity': qty, 'newClientOrderId': client_oid},
+                        cred_cfg['apiKey'], cred_cfg['secretKey'], testnet=(mode == 'testnet'),
+                    )
+                except Exception:
+                    resp = None
+            if resp is None:
+                resp = self.client.signed_request(
+                    'POST', '/fapi/v1/order',
+                    {'symbol': symbol, 'side': order_side, 'type': 'MARKET', 'quantity': qty, 'newClientOrderId': make_client_order_id() if use_maker else client_oid},
+                    cred_cfg['apiKey'], cred_cfg['secretKey'], testnet=(mode == 'testnet'),
+                )
             ex_oid = str(resp.get('orderId') or '')
             if float(resp.get('avgPrice') or 0) > 0:
                 fill_price = float(resp['avgPrice'])
@@ -1090,8 +1329,8 @@ class FuturesService:
             )
         else:
             db.execute(
-                'INSERT INTO futures_positions(account_id,symbol,side,quantity,entry_price,leverage,margin,peak_price,pyramid_count,opened_at,updated_at,scale_out_stage) VALUES(?,?,?,?,?,?,?,?,?,?,?,0)',
-                (account_row['id'], symbol, target_side, qty, fill_price, lev, round(actual_margin, 4), fill_price, 0, iso_now(), iso_now()),
+                'INSERT INTO futures_positions(account_id,symbol,side,quantity,entry_price,leverage,margin,peak_price,worst_price,pyramid_count,opened_at,updated_at,scale_out_stage) VALUES(?,?,?,?,?,?,?,?,?,0,?,?,0)',
+                (account_row['id'], symbol, target_side, qty, fill_price, lev, round(actual_margin, 4), fill_price, fill_price, iso_now(), iso_now()),
             )
 
         oid = 'ford_' + uuid.uuid4().hex
@@ -1134,7 +1373,14 @@ class FuturesService:
                         ai_pred = ai_svc.predict('US', sym, bars, horizon=5, use_kronos=True, cache_ttl=90)
                     except Exception:
                         ai_pred = None
-                sig = evaluate_futures_bars(sym, bars, funding_rate=tk.get('fundingRate', 0.0), flow=flow, ai_pred=ai_pred, htf_trend=htf_trend)
+                sig = evaluate_futures_bars(
+                    sym, bars,
+                    funding_rate=tk.get('fundingRate', 0.0),
+                    flow=flow,
+                    ai_pred=ai_pred,
+                    htf_trend=htf_trend,
+                    obi_info=self.client.orderbook_obi(sym, limit=20),
+                )
             except Exception:
                 sig = {'direction': 'NEUTRAL', 'score': 50.0, 'atrPct': 0.015, 'stopDistPct': 0.02, 'pyramidTriggerPct': 0.022, 'flow': {}, 'reason': '行情拉取受限'}
             return {**tk, 'signal': sig}
@@ -1242,8 +1488,13 @@ class FuturesService:
             confirm_tok = 'CONFIRM' if row['mode'] == 'mainnet' else None
             actions_done = 0
             closed_this_cycle = set()
+            now_iso = iso_now()
+            active_blackout = db.execute(
+                "SELECT * FROM macro_blackout_windows WHERE tenant_id=? AND market_scope IN ('CRYPTO','ALL') AND starts_at<=? AND ends_at>=? ORDER BY max_leverage_cap ASC LIMIT 1",
+                (tenant, now_iso, now_iso),
+            ).fetchone()
 
-            # 1. Cold-Blooded Defense, Partial Scale-Out & Floating-Profit Pyramiding
+            # 1. Cold-Blooded Defense, MFE/MAE Tracking, Macro Breakeven Shield, Scale-Out & Pyramiding
             for pos in list(snap['positions']):
                 sym = pos['symbol']
                 mk = pos['markPrice']
@@ -1251,7 +1502,15 @@ class FuturesService:
                 atr = float(sig.get('atrPct') or 0.015)
                 is_long = pos['side'] == 'LONG'
                 peak = max(pos['peak_price'], mk) if is_long else min(pos['peak_price'], mk)
-                db.execute('UPDATE futures_positions SET peak_price=? WHERE account_id=? AND symbol=?', (peak, account_id, sym))
+                prev_worst = float(pos['worst_price']) if pos.get('worst_price') is not None else float(pos['entry_price'])
+                worst = min(prev_worst, mk) if is_long else max(prev_worst, mk)
+                db.execute('UPDATE futures_positions SET peak_price=?,worst_price=? WHERE account_id=? AND symbol=?', (peak, worst, account_id, sym))
+                if active_blackout and active_blackout['auto_breakeven']:
+                    if (is_long and mk >= pos['entry_price'] * 1.003) or ((not is_long) and mk <= pos['entry_price'] * 0.997):
+                        try:
+                            self.execute_order(db, tenant, row, sym, 'LOCK_BREAKEVEN', reason=f'🛡️ 宏观高危窗口[{active_blackout["title"]}]自动上移保本护盾', confirm=confirm_tok)
+                        except Exception:
+                            pass
 
                 move_from_entry = (mk / pos['entry_price'] - 1.0) if is_long else (pos['entry_price'] / mk - 1.0)
                 peak_move = (peak / pos['entry_price'] - 1.0) if is_long else (pos['entry_price'] / peak - 1.0)
@@ -1338,18 +1597,24 @@ class FuturesService:
                     if d == 'SHORT' and not btc_gate['allowAltShort'] and sig.get('squeezeType') != 'LONG_SQUEEZE':
                         continue
                 eff_score = float(sig['score']) + ((btc_gate['shortBoost'] if d == 'SHORT' else btc_gate['longBoost']) if sym != 'BTCUSDT' else 0.0)
-                if eff_score < float(cfg['entryScore']):
+                req_score = float(cfg['entryScore']) + (5.0 if active_blackout else 0.0)
+                if eff_score < req_score:
                     continue
                 if d == 'SHORT' and not cfg.get('allowShort', True):
                     continue
                 row_fresh = db.execute('SELECT * FROM futures_accounts WHERE id=?', (account_id,)).fetchone()
                 act = 'OPEN_LONG' if d == 'LONG' else 'OPEN_SHORT'
+                eff_lev = int(row_fresh['leverage'])
+                if cfg.get('volTargetEnabled', True):
+                    eff_lev = compute_vol_targeted_leverage(eff_lev, sig.get('atrPct', 0.012))
+                if active_blackout:
+                    eff_lev = min(eff_lev, max(1, int(active_blackout['max_leverage_cap'] or 3)))
                 sq_tag = ' · 🔥轧空瀑布' if sig.get('squeezeType') == 'SHORT_SQUEEZE' else (' · 🩸多杀多瀑布' if sig.get('squeezeType') == 'LONG_SQUEEZE' else '')
                 try:
                     self.execute_order(
                         db, tenant, row_fresh, sym, act,
-                        leverage=row_fresh['leverage'],
-                        reason=f'⚡ 全攻全守重拳开{"多" if d=="LONG" else "空"}（{eff_score:.1f} 分{sq_tag} · {sizing_lbl} · {sig["reason"]}）',
+                        leverage=eff_lev,
+                        reason=f'⚡ 全攻全守重拳开{"多" if d=="LONG" else "空"}（{eff_score:.1f} 分 · 动态杠杆 {eff_lev}x{sq_tag} · {sizing_lbl} · {sig["reason"]}）',
                         confirm=confirm_tok,
                     )
                     held_syms.add(sym)
@@ -1511,7 +1776,13 @@ class FuturesService:
                 raise self.error(400, '交易动作必须为 OPEN_LONG、OPEN_SHORT、ADD_LONG、ADD_SHORT、REDUCE_HALF、REVERSE、LOCK_BREAKEVEN 或 CLOSE')
             margin_usdt = float(body['marginUsdt']) if body.get('marginUsdt') else None
             lev = int(body['leverage']) if body.get('leverage') else None
-            res = self.execute_order(db, tenant, row, symbol, action, margin_usdt=margin_usdt, leverage=lev, reason=str(body.get('reason') or f'手动执行 {action}'), confirm=body.get('confirm'))
+            res = self.execute_order(
+                db, tenant, row, symbol, action,
+                margin_usdt=margin_usdt, leverage=lev,
+                reason=str(body.get('reason') or f'手动执行 {action}'),
+                confirm=body.get('confirm'),
+                execution_style=body.get('executionStyle'),
+            )
             self._notify(tenant, row['id'])
             return handler.response(201, res)
 
@@ -1586,6 +1857,9 @@ class FuturesService:
             merged['pyramidEnabled'] = bool(merged.get('pyramidEnabled', True))
             merged['scaleOutEnabled'] = bool(merged.get('scaleOutEnabled', True))
             merged['allowShort'] = bool(merged.get('allowShort', True))
+            merged['volTargetEnabled'] = bool(merged.get('volTargetEnabled', True))
+            if merged.get('executionStyle') not in ('taker_instant', 'maker_priority'):
+                merged['executionStyle'] = 'taker_instant'
             if merged.get('interval') not in ('5m', '15m', '1h', '4h'):
                 merged['interval'] = '15m'
             lev = int(body.get('leverage') or row['leverage'])
@@ -1600,6 +1874,83 @@ class FuturesService:
             self.wakeup.set()
             updated = db.execute('SELECT * FROM futures_accounts WHERE id=?', (row['id'],)).fetchone()
             return handler.response(200, self._account_snapshot(db, updated))
+
+        if path == '/api/futures/arbitrage' and method == 'GET':
+            from urllib.parse import parse_qs, urlparse
+            q = parse_qs(urlparse(handler.path).query)
+            iv = (q.get('interval', ['1h'])[0] or '1h')
+            if iv not in ('15m', '1h', '4h', '1d'):
+                iv = '1h'
+            try:
+                live_map = self.client.public_market_map(cache_ttl=5.0)
+            except Exception:
+                live_map = {}
+            carry = scan_funding_carry(live_map)
+            pairs_out = []
+            for sa, sb in STAT_ARB_UNIVERSE:
+                try:
+                    ba = self.client.klines(sa, interval=iv, limit=70, cache_ttl=30.0)
+                    bb = self.client.klines(sb, interval=iv, limit=70, cache_ttl=30.0)
+                    ev = evaluate_pair_cointegration(sa, ba, sb, bb)
+                    if ev:
+                        pairs_out.append(ev)
+                except Exception:
+                    continue
+            pairs_out.sort(key=lambda x: (1 if x['signal'] != 'NEUTRAL' else 0, abs(x['zScore'])), reverse=True)
+            open_arbs = [dict(r) for r in db.execute("SELECT * FROM futures_arb_pairs WHERE tenant_id=? AND status='open' ORDER BY opened_at DESC", (tenant,)).fetchall()]
+            for oa in open_arbs:
+                oa.pop('tenant_id', None)
+            return handler.response(200, {'interval': iv, 'carryOpportunities': carry, 'pairOpportunities': pairs_out, 'openArbPairs': open_arbs})
+
+        # /api/futures/accounts/<id>/arbitrage
+        if len(m_acc) == 6 and m_acc[:4] == ['', 'api', 'futures', 'accounts'] and m_acc[5] == 'arbitrage' and method == 'POST':
+            db.execute('BEGIN IMMEDIATE')
+            row = self._owned_account(db, tenant, m_acc[4])
+            if row['mode'] == 'mainnet' and body.get('confirm') != 'CONFIRM':
+                raise self.error(409, '实盘主网开启双腿对冲套利需输入 CONFIRM 确认')
+            stype = str(body.get('strategyType') or 'stat_arb')
+            sym_a = str(body.get('legASymbol') or '').upper()
+            side_a = str(body.get('legASide') or '').upper()
+            sym_b = str(body.get('legBSymbol') or '').upper()
+            side_b = str(body.get('legBSide') or '').upper()
+            if sym_a not in FUTURES_UNIVERSE or sym_b not in FUTURES_UNIVERSE or sym_a == sym_b:
+                raise self.error(400, '请选择两个不同的有效永续合约标的')
+            if side_a not in ('LONG', 'SHORT') or side_b not in ('LONG', 'SHORT') or side_a == side_b:
+                raise self.error(400, '市场中性套利要求双腿方向相反（一多一空）')
+            tot_margin = max(20.0, float(body.get('marginUsdt') or 1000.0))
+            lev = max(1, min(20, int(body.get('leverage') or min(5, row['leverage']))))
+            half_m = round(tot_margin * 0.5, 2)
+            act_a = 'OPEN_LONG' if side_a == 'LONG' else 'OPEN_SHORT'
+            act_b = 'OPEN_LONG' if side_b == 'LONG' else 'OPEN_SHORT'
+            res_a = self.execute_order(db, tenant, row, sym_a, act_a, margin_usdt=half_m, leverage=lev, reason=f'⚖️ 中性套利开立 A 腿 ({stype})', confirm=body.get('confirm'), execution_style='maker_priority')
+            row_fresh = db.execute('SELECT * FROM futures_accounts WHERE id=?', (row['id'],)).fetchone()
+            res_b = self.execute_order(db, tenant, row_fresh, sym_b, act_b, margin_usdt=half_m, leverage=lev, reason=f'⚖️ 中性套利开立 B 腿 ({stype})', confirm=body.get('confirm'), execution_style='maker_priority')
+            pid = 'arb_' + uuid.uuid4().hex
+            z_in = float(body['entryZscore']) if body.get('entryZscore') is not None else None
+            db.execute(
+                'INSERT INTO futures_arb_pairs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (pid, tenant, row['id'], stype, sym_a, side_a, sym_b, side_b, tot_margin, lev, z_in, None, 0.35, 3.6, 'open', str(body.get('note') or stype)[:120], iso_now(), None),
+            )
+            self._notify(tenant, row['id'])
+            return handler.response(201, {'id': pid, 'legA': res_a, 'legB': res_b})
+
+        # /api/futures/accounts/<id>/arbitrage/<pid>/close
+        if len(m_acc) == 8 and m_acc[:4] == ['', 'api', 'futures', 'accounts'] and m_acc[5] == 'arbitrage' and m_acc[7] == 'close' and method == 'POST':
+            db.execute('BEGIN IMMEDIATE')
+            row = self._owned_account(db, tenant, m_acc[4])
+            arb = db.execute("SELECT * FROM futures_arb_pairs WHERE id=? AND account_id=? AND status='open'", (m_acc[6], row['id'])).fetchone()
+            if not arb:
+                raise self.error(404, '未找到活跃的套利组合')
+            closed_legs = []
+            for sym_leg in (arb['leg_a_symbol'], arb['leg_b_symbol']):
+                p_chk = db.execute('SELECT quantity FROM futures_positions WHERE account_id=? AND symbol=?', (row['id'], sym_leg)).fetchone()
+                if p_chk and p_chk['quantity'] > 0:
+                    fresh_r = db.execute('SELECT * FROM futures_accounts WHERE id=?', (row['id'],)).fetchone()
+                    r_cl = self.execute_order(db, tenant, fresh_r, sym_leg, 'CLOSE', reason='⚖️ 中性套利组合双腿平仓落袋', confirm=body.get('confirm'))
+                    closed_legs.append({'symbol': sym_leg, **r_cl})
+            db.execute("UPDATE futures_arb_pairs SET status='closed',closed_at=? WHERE id=?", (iso_now(), arb['id']))
+            self._notify(tenant, row['id'])
+            return handler.response(200, {'id': arb['id'], 'closedLegs': closed_legs})
 
         # /api/futures/accounts/<id>/reconcile
         if len(m_acc) == 6 and m_acc[:4] == ['', 'api', 'futures', 'accounts'] and m_acc[5] == 'reconcile':
