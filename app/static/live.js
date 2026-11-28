@@ -10,12 +10,16 @@ const liveEngineState = {
   qBindings: [],
   qStatus: null,
   selectedQCredId: null,
+  fStream: null,
+  fStreamAccId: null,
 };
 
 window.addEventListener('workspace-reset', () => {
+  liveEngineState.fStream?.close();
   Object.assign(liveEngineState, {
     tab: 'futures', interval: '15m', radar: [], fAccounts: [], fCreds: [],
     selectedAccountId: null, qCreds: [], qBindings: [], qStatus: null, selectedQCredId: null,
+    fStream: null, fStreamAccId: null,
   });
 });
 
@@ -206,13 +210,20 @@ async function renderFuturesTab(token) {
         </form>
       </section>
 
+      ${(acc.equityHistory || []).length >= 2 ? `
+        <section class="panel">
+          <div class="panel-head"><h2>📈 合约账户 7×24h 实时净值曲线（${acc.equityHistory.length} 个采样点）</h2><span class="pill">SSE 实时推送</span></div>
+          <canvas id="f-acc-equity-chart" class="chart" aria-label="合约账户实时净值曲线"></canvas>
+        </section>
+      ` : ''}
+
       <div class="grid">
         <section class="panel">
           <div class="panel-head"><h2>当前合约持仓（${acc.positions.length}）</h2>${isMainnet ? field('f-manual-confirm', '实盘操作口令', '', 'text', 'placeholder="输入 CONFIRM 后点击平仓/下单"') : ''}</div>
           ${acc.positions.length ? `
             <div class="table-scroll">
               <table>
-                <thead><tr><th>合约标的</th><th>方向 / 杠杆</th><th>数量 / 保证金</th><th>均价 / 标记价</th><th>强平价</th><th>状态</th><th>浮动盈亏 (ROE)</th><th>操作</th></tr></thead>
+                <thead><tr><th>合约标的</th><th>方向 / 杠杆</th><th>数量 / 保证金</th><th>均价 / 标记价</th><th>强平价</th><th>状态</th><th>浮动盈亏 (ROE)</th><th>闪电战术操作</th></tr></thead>
                 <tbody>
                   ${acc.positions.map(p => `<tr>
                     <td><strong>${escape(p.symbol)}</strong><div class="mini-label">${escape(p.name)}</div></td>
@@ -223,8 +234,10 @@ async function renderFuturesTab(token) {
                     <td><div class="mini-label">滚仓 ${p.pyramid_count}次<br>${p.scale_out_stage ? '已锁半仓✓' : '满编持仓'}</div></td>
                     <td class="${p.unrealizedPnl >= 0 ? 'green' : 'red'}"><strong>${p.unrealizedPnl >= 0 ? '+' : ''}${money(p.unrealizedPnl)} U</strong><div class="mini-label">${p.roePct >= 0 ? '+' : ''}${p.roePct}% ROE</div></td>
                     <td>
-                      <button type="button" data-f-half="${escape(p.symbol)}">减半锁利</button>
-                      <button type="button" data-f-close="${escape(p.symbol)}">全平</button>
+                      <button type="button" data-f-be="${escape(p.symbol)}" title="将止损一键锁死在开仓成本线之上">🛡️保本</button>
+                      <button type="button" data-f-half="${escape(p.symbol)}" title="平掉50%仓位落袋锁利">减半</button>
+                      <button type="button" data-f-rev="${escape(p.symbol)}" title="平掉当前仓位并反手同保证金开反向单">⇄反手</button>
+                      <button type="button" data-f-close="${escape(p.symbol)}" title="市价全平">全平</button>
                     </td>
                   </tr>`).join('')}
                 </tbody>
@@ -508,6 +521,65 @@ async function renderFuturesTab(token) {
         }
       };
     });
+
+    document.querySelectorAll('[data-f-rev]').forEach(btn => {
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try {
+          await api(`/api/futures/accounts/${acc.id}/order`, 'POST', {
+            symbol: btn.dataset.fRev,
+            action: 'REVERSE',
+            reason: '手动闪电一键反手',
+            confirm: confirmVal(),
+          });
+          toast(`⇄ ${btn.dataset.fRev} 已完成一键反手！`);
+          await renderFuturesTab(token);
+        } catch (err) {
+          toast(err.message);
+          btn.disabled = false;
+        }
+      };
+    });
+
+    document.querySelectorAll('[data-f-be]').forEach(btn => {
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try {
+          const r = await api(`/api/futures/accounts/${acc.id}/order`, 'POST', {
+            symbol: btn.dataset.fBe,
+            action: 'LOCK_BREAKEVEN',
+            reason: '手动一键开启保本护盾',
+            confirm: confirmVal(),
+          });
+          toast(`🛡️ ${btn.dataset.fBe} 已锁定保本止损价 ${r.triggerPrice}！`);
+          await renderFuturesTab(token);
+        } catch (err) {
+          toast(err.message);
+          btn.disabled = false;
+        }
+      };
+    });
+
+    if ($('#f-acc-equity-chart') && typeof plot === 'function' && (acc.equityHistory || []).length >= 2) {
+      plot($('#f-acc-equity-chart'), acc.equityHistory);
+    }
+
+    if (liveEngineState.fStreamAccId !== acc.id || !liveEngineState.fStream) {
+      liveEngineState.fStream?.close();
+      const es = new EventSource(`/api/futures/accounts/${acc.id}/events`);
+      liveEngineState.fStream = es;
+      liveEngineState.fStreamAccId = acc.id;
+      es.addEventListener('account', () => {
+        if (token !== state.pageToken || location.pathname !== '/live' || liveEngineState.tab !== 'futures') {
+          es.close();
+          if (liveEngineState.fStream === es) liveEngineState.fStream = null;
+          return;
+        }
+        const activeTag = document.activeElement?.tagName;
+        if (activeTag === 'INPUT' || activeTag === 'SELECT' || activeTag === 'TEXTAREA') return;
+        renderFuturesTab(token);
+      });
+    }
 
     document.querySelectorAll('[data-f-close]').forEach(btn => {
       btn.onclick = async () => {

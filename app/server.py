@@ -262,12 +262,13 @@ class Handler(BaseHTTPRequestHandler):
         self.request_body = body
         if path == '/api/health' and self.command == 'GET':
             return self.response(200, {'status': 'ok', 'mode': 'local_research', 'modelConfigured': bool(os.environ.get('MODEL_GATEWAY_URL'))})
-        stream=re.fullmatch(r'/api/paper/accounts/([^/]+)/events',path)
+        stream=re.fullmatch(r'/api/(paper|futures)/accounts/([^/]+)/events',path)
         if stream and self.command=='GET':
+            tbl = 'paper_accounts' if stream[1] == 'paper' else 'futures_accounts'
             with store.db()as db:
                 user,_=self.auth(db)
-                if not db.execute('SELECT 1 FROM paper_accounts WHERE id=? AND tenant_id=?',(stream[1],user['tenant_id'])).fetchone():raise APIError(404,'模拟账户不存在')
-            return self.server.paper_events.stream(self,user['tenant_id'],stream[1],self.server.stop_worker)
+                if not db.execute(f'SELECT 1 FROM {tbl} WHERE id=? AND tenant_id=?',(stream[2],user['tenant_id'])).fetchone():raise APIError(404,'账户不存在')
+            return self.server.paper_events.stream(self,user['tenant_id'],stream[2],self.server.stop_worker)
         if not path.startswith('/api/') and self.command == 'GET':
             assets = {'/app.js': ('app.js', 'text/javascript; charset=utf-8'), '/paper-terminal.js': ('paper-terminal.js', 'text/javascript; charset=utf-8'), '/potential.js': ('potential.js', 'text/javascript; charset=utf-8'), '/ai.js': ('ai.js', 'text/javascript; charset=utf-8'), '/live.js': ('live.js', 'text/javascript; charset=utf-8'), '/style.css': ('style.css', 'text/css; charset=utf-8')}
             if path=='/protected-storage.js':assets[path]=('protected-storage.js','text/javascript; charset=utf-8')

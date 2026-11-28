@@ -211,12 +211,16 @@ def _exceeds_cluster_cap(db, tenant, account_id, stock, corr_cap=0.78, max_secto
     cand_sec = (stock.get('sector') or '').strip()
     if cand_sec:
         same_sec = 0
-        for r in held_rows:
-            parts = r['symbol'].split(':', 1)
-            if len(parts) == 2:
-                s_row = db.execute('SELECT sector FROM market_stocks WHERE market=? AND symbol=?', (parts[0], parts[1])).fetchone()
-                if s_row and (s_row['sector'] or '').strip() == cand_sec:
-                    same_sec += 1
+        pairs = [r['symbol'].split(':', 1) for r in held_rows if ':' in r['symbol']]
+        if pairs:
+            by_mkt = {}
+            for m_k, s_k in pairs:
+                by_mkt.setdefault(m_k, []).append(s_k)
+            for m_k, syms in by_mkt.items():
+                ph = ','.join('?' for _ in syms)
+                for s_row in db.execute(f'SELECT sector FROM market_stocks WHERE market=? AND symbol IN ({ph})', (m_k, *syms)):
+                    if (s_row['sector'] or '').strip() == cand_sec:
+                        same_sec += 1
         if same_sec >= max_sector:
             return True
     cand_ds = db.execute('SELECT bars FROM datasets WHERE tenant_id=? AND symbol=? ORDER BY imported_at DESC LIMIT 1', (tenant, cand_sym)).fetchone()
@@ -737,7 +741,15 @@ class AutoTrader:
                     stale.append(p['symbol']);continue
                 marks[p['symbol']]=q;equity+=q['price']*p['quantity']
             high=max(control['high_water']or equity,equity);day=session['tradeDate'];baseline=control['day_equity']if control['day']==day else equity
-            if not stale:db.execute('UPDATE paper_autopilot SET high_water=?,day=?,day_equity=? WHERE account_id=?',(high,day,baseline,identity))
+            if not stale:
+                db.execute('UPDATE paper_autopilot SET high_water=?,day=?,day_equity=? WHERE account_id=?',(high,day,baseline,identity))
+                prev_sn=db.execute('SELECT observed_at,cash,peak_equity FROM paper_equity_snapshots WHERE account_id=? ORDER BY observed_at DESC LIMIT 1',(identity,)).fetchone()
+                now_utc=datetime.now(timezone.utc)
+                if (not prev_sn) or (now_utc-datetime.fromisoformat(prev_sn['observed_at'])).total_seconds()>=60 or abs(float(prev_sn['cash'])-float(account['cash']))>1e-4:
+                    pk_sn=max(equity,float(prev_sn['peak_equity']) if prev_sn else float(account['initial_cash']))
+                    dd_sn=max(0.0,1.0-equity/pk_sn) if pk_sn>0 else 0.0
+                    mv_sn=sum(marks[p['symbol']]['price']*p['quantity'] for p in positions if p['symbol'] in marks)
+                    db.execute('INSERT INTO paper_equity_snapshots VALUES(?,?,?,?,?,?,?)',(identity,now_utc.isoformat(),equity,account['cash'],mv_sn,pk_sn,dd_sn))
             if not stale and ((high and 1-equity/high>=config['maxDrawdownPct']/100)or(baseline and 1-equity/baseline>=config['dailyLossPct']/100)):
                 db.execute("UPDATE paper_autopilot SET enabled=0,status='risk_paused' WHERE account_id=?",(identity,));self.event(db,identity,'risk','账户亏损达到风险阈值，自动停止；持仓未强制清仓',{'equity':equity,'highWater':high,'dayEquity':baseline});return True
             count=sum(trading.local_time(market,datetime.fromisoformat(r['created_at'])).date().isoformat()==day for r in db.execute("SELECT created_at FROM paper_auto_events WHERE account_id=? AND kind='filled'",(identity,)))

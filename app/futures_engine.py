@@ -715,10 +715,29 @@ class FuturesService:
             analytics=analytics,
             events=events,
         )
+        try:
+            prev_sn = db.execute('SELECT observed_at,wallet_balance,peak_equity FROM futures_equity_snapshots WHERE account_id=? ORDER BY observed_at DESC LIMIT 1', (acc['id'],)).fetchone()
+            now_dt = datetime.now(timezone.utc)
+            pk_eq = max(equity, float(prev_sn['peak_equity']) if prev_sn else float(acc['initial_balance']))
+            dd_eq = max(0.0, 1.0 - equity / pk_eq) if pk_eq > 0 else 0.0
+            if (not prev_sn) or (now_dt - datetime.fromisoformat(prev_sn['observed_at'])).total_seconds() >= 60.0 or abs(float(prev_sn['wallet_balance']) - float(acc['wallet_balance'])) > 1e-4:
+                db.execute('INSERT INTO futures_equity_snapshots VALUES(?,?,?,?,?,?,?)', (acc['id'], now_dt.isoformat(), round(equity, 2), round(acc['wallet_balance'], 2), round(total_upnl, 2), round(pk_eq, 2), round(dd_eq, 5)))
+            hist_rows = [dict(r) for r in db.execute('SELECT observed_at,equity,drawdown FROM futures_equity_snapshots WHERE account_id=? ORDER BY observed_at DESC LIMIT 400', (acc['id'],)).fetchall()][::-1]
+            acc['equityHistory'] = [{'date': r['observed_at'][:16].replace('T', ' '), 'equity': r['equity'], 'drawdown': r['drawdown']} for r in hist_rows]
+        except Exception:
+            acc['equityHistory'] = []
         return acc
 
+    def _notify(self, tenant, account_id):
+        ev = getattr(self.server, 'paper_events', None)
+        if ev:
+            try:
+                ev.publish(tenant, account_id)
+            except Exception:
+                pass
+
     def execute_order(self, db, tenant, account_row, symbol, action, margin_usdt=None, leverage=None, reason='手动合约委托', confirm=None):
-        """Execute OPEN_LONG, OPEN_SHORT, ADD_LONG, ADD_SHORT, REDUCE_HALF, or CLOSE."""
+        """Execute OPEN_LONG, OPEN_SHORT, ADD_LONG, ADD_SHORT, REDUCE_HALF, REVERSE, LOCK_BREAKEVEN, or CLOSE."""
         if symbol not in FUTURES_UNIVERSE:
             raise self.error(400, f'不支持的合约标的：{symbol}')
         spec = FUTURES_UNIVERSE[symbol]
@@ -737,6 +756,33 @@ class FuturesService:
         fee_rate = float(cfg.get('takerFeeBps', 4.0)) / 10000.0
 
         pos = db.execute('SELECT * FROM futures_positions WHERE account_id=? AND symbol=?', (account_row['id'], symbol)).fetchone()
+
+        if action == 'LOCK_BREAKEVEN':
+            if not pos or pos['quantity'] <= 0:
+                raise self.error(409, f'{symbol} 当前无持仓，无法设置保本止损')
+            is_long = pos['side'] == 'LONG'
+            if (is_long and mark_price <= pos['entry_price'] * 1.0015) or ((not is_long) and mark_price >= pos['entry_price'] * 0.9985):
+                raise self.error(409, '当前尚未产生足够顺势浮盈，暂无法将止损上移至成本保护线之上')
+            be_price = round(pos['entry_price'] * (1.0012 if is_long else 0.9988), spec['priceDec'])
+            ot = 'close_sl_long' if is_long else 'close_sl_short'
+            stamp_iso = iso_now()
+            db.execute("UPDATE futures_conditional_orders SET status='cancelled',updated_at=? WHERE account_id=? AND symbol=? AND order_type=? AND status='open'", (stamp_iso, account_row['id'], symbol, ot))
+            cid = 'fcond_' + uuid.uuid4().hex
+            db.execute('INSERT INTO futures_conditional_orders VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (cid, tenant, account_row['id'], symbol, ot, 'CLOSE', be_price, None, pos['leverage'], None, 'open', '🛡️ 一键保本护盾', stamp_iso, stamp_iso))
+            self._event(db, account_row['id'], 'control', f'🛡️ {symbol} 已开启一键保本止损护盾（触发价 {be_price}）', {'symbol': symbol, 'triggerPrice': be_price})
+            self._notify(tenant, account_row['id'])
+            return {'conditionalOrderId': cid, 'symbol': symbol, 'triggerPrice': be_price, 'action': 'LOCK_BREAKEVEN'}
+
+        if action == 'REVERSE':
+            if not pos or pos['quantity'] <= 0:
+                raise self.error(409, f'{symbol} 当前无持仓可反手')
+            prev_margin = float(pos['margin'])
+            opp_action = 'OPEN_SHORT' if pos['side'] == 'LONG' else 'OPEN_LONG'
+            self.execute_order(db, tenant, account_row, symbol, 'CLOSE', reason=f'⇄ 一键反手平掉原 {pos["side"]} 仓', confirm=confirm)
+            fresh_row = db.execute('SELECT * FROM futures_accounts WHERE id=?', (account_row['id'],)).fetchone()
+            res = self.execute_order(db, tenant, fresh_row, symbol, opp_action, margin_usdt=prev_margin, leverage=pos['leverage'], reason=f'⇄ 一键反手开立新 {"空" if opp_action=="OPEN_SHORT" else "多"} 仓', confirm=confirm)
+            self._notify(tenant, account_row['id'])
+            return res
         client_oid = make_client_order_id()
         ex_oid = None
 
@@ -1088,6 +1134,8 @@ class FuturesService:
             db.execute("UPDATE futures_accounts SET status='running' WHERE id=?", (account_id,))
             if actions_done == 0:
                 self._event(db, account_id, 'cycle', f'7×24h 雷达巡检完成（持仓 {len(held_syms)}/{cfg["maxPositions"]}，净值 {equity:.2f} USDT）', {'equity': equity})
+            else:
+                self._notify(tenant, account_id)
         return True
 
     def api(self, handler, db, user, path, body):
@@ -1222,11 +1270,12 @@ class FuturesService:
             row = self._owned_account(db, tenant, m_acc[4])
             symbol = str(body.get('symbol') or '').upper()
             action = str(body.get('action') or '').upper()
-            if action not in ('OPEN_LONG', 'OPEN_SHORT', 'ADD_LONG', 'ADD_SHORT', 'REDUCE_HALF', 'CLOSE'):
-                raise self.error(400, '交易动作必须为 OPEN_LONG、OPEN_SHORT、ADD_LONG、ADD_SHORT、REDUCE_HALF 或 CLOSE')
+            if action not in ('OPEN_LONG', 'OPEN_SHORT', 'ADD_LONG', 'ADD_SHORT', 'REDUCE_HALF', 'REVERSE', 'LOCK_BREAKEVEN', 'CLOSE'):
+                raise self.error(400, '交易动作必须为 OPEN_LONG、OPEN_SHORT、ADD_LONG、ADD_SHORT、REDUCE_HALF、REVERSE、LOCK_BREAKEVEN 或 CLOSE')
             margin_usdt = float(body['marginUsdt']) if body.get('marginUsdt') else None
             lev = int(body['leverage']) if body.get('leverage') else None
             res = self.execute_order(db, tenant, row, symbol, action, margin_usdt=margin_usdt, leverage=lev, reason=str(body.get('reason') or f'手动执行 {action}'), confirm=body.get('confirm'))
+            self._notify(tenant, row['id'])
             return handler.response(201, res)
 
         # /api/futures/accounts/<id>/flatten

@@ -247,8 +247,35 @@ function renderTerminalPool(){
   }catch(e){toast(e.message);}finally{button.removeAttribute('data-paper-busy');button.disabled=false;button.textContent='加入交易';}
  });
 }
-function terminalPositionsMarkup(a,market){if(!a.positions.length)return '<h2>持仓股票（0）</h2>'+empty('暂无持仓。');return `<h2>持仓股票（${a.positions.length}）</h2><div class="table-scroll"><table><thead><tr><th>股票名称 / 代码</th><th>持有 / 可卖</th><th>成本价</th><th>源报价 / 日期</th><th>市值</th><th>浮动盈亏</th></tr></thead><tbody>${a.positions.map(p=>`<tr data-live-key="${escape(p.symbol)}" class="terminal-position-row" data-terminal-research="${escape(p.symbol.split(':').slice(1).join(':'))}" tabindex="0" role="link" aria-label="查看 ${escape(p.name||p.symbol)} 详细资料"><td><strong>${escape(p.name||p.symbol)}</strong><div class="mini-label">${escape(p.symbol)}</div></td><td>${p.quantity} / ${p.availableQuantity??p.quantity}</td><td>${terminalPrice(p.cost/p.quantity,market)}</td><td>${terminalPrice(p.markPrice,market)}<div class="mini-label">${escape(p.markDate)}${p.quote?.fresh?'':' · 延迟 / 历史'}</div></td><td>${money(p.marketValue)}</td><td class="${terminalDirection(p.unrealizedPnl)}">${money(p.unrealizedPnl)}<div class="mini-label">${p.cost?terminalPercent(p.unrealizedPnl/p.cost):'—'}</div></td></tr>`).join('')}</tbody></table></div>`;}
-function bindTerminalPositionResearch(root){root?.querySelectorAll('[data-terminal-research]').forEach(row=>{const open=()=>window.openStockResearchDialog?.(terminalState.market,row.dataset.terminalResearch);row.onclick=open;row.onkeydown=event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();open();}};});}
+function terminalPositionsMarkup(a,market){if(!a.positions.length)return '<h2>持仓股票（0）</h2>'+empty('暂无持仓。');return `<h2>持仓股票（${a.positions.length}）</h2><div class="table-scroll"><table><thead><tr><th>股票名称 / 代码</th><th>持有 / 可卖</th><th>成本价</th><th>源报价 / 日期</th><th>市值</th><th>浮动盈亏</th><th>闪电操作</th></tr></thead><tbody>${a.positions.map(p=>{const rawCode=p.symbol.split(':').slice(1).join(':'),avail=p.availableQuantity??p.quantity,avgPx=(p.cost/p.quantity);return `<tr data-live-key="${escape(p.symbol)}" class="terminal-position-row" data-terminal-research="${escape(rawCode)}" tabindex="0" role="link" aria-label="查看 ${escape(p.name||p.symbol)} 详细资料"><td><strong>${escape(p.name||p.symbol)}</strong><div class="mini-label">${escape(p.symbol)}</div></td><td>${p.quantity} / ${avail}</td><td>${terminalPrice(avgPx,market)}</td><td>${terminalPrice(p.markPrice,market)}<div class="mini-label">${escape(p.markDate)}${p.quote?.fresh?'':' · 延迟 / 历史'}</div></td><td>${money(p.marketValue)}</td><td class="${terminalDirection(p.unrealizedPnl)}">${money(p.unrealizedPnl)}<div class="mini-label">${p.cost?terminalPercent(p.unrealizedPnl/p.cost):'—'}</div></td><td class="pos-quick-actions"><button type="button" data-pos-half="${escape(p.symbol)}" data-pos-avail="${avail}" ${avail<=0?'disabled':''} title="市价卖出 50% 可卖整手">减半</button><button type="button" data-pos-be="${escape(rawCode)}" data-pos-qty="${p.quantity}" data-pos-entry="${avgPx.toFixed(4)}" title="预埋成本价+0.2%保本止损条件单">保本单</button><button type="button" data-pos-close="${escape(p.symbol)}" data-pos-avail="${avail}" ${avail<=0?'disabled':''} title="市价清仓全部可卖股数">全平</button></td></tr>`;}).join('')}</tbody></table></div>`;}
+function bindTerminalPositionResearch(root){
+ root?.querySelectorAll('[data-terminal-research]').forEach(row=>{const open=ev=>{if(ev?.target?.closest?.('button'))return;window.openStockResearchDialog?.(terminalState.market,row.dataset.terminalResearch);};row.onclick=open;row.onkeydown=event=>{if(event.key==='Enter'||event.key===' '){if(event.target?.closest?.('button'))return;event.preventDefault();open(event);}};});
+ root?.querySelectorAll('[data-pos-half],[data-pos-close]').forEach(btn=>btn.onclick=async ev=>{
+  ev.stopPropagation();
+  const sym=btn.dataset.posHalf||btn.dataset.posClose,avail=Number(btn.dataset.posAvail||0),isHalf=Boolean(btn.dataset.posHalf);
+  const ds=state.data.find(d=>d.symbol===sym&&d.currency===state.account?.currency);
+  if(!ds){toast('未找到该持仓对应的数据集');return;}
+  const step=terminalState.market==='US'?1:100;
+  let qty=isHalf?Math.floor((avail/2)/step)*step:avail;
+  if(qty<step)qty=avail;
+  if(qty<=0){toast('当前无今日可卖股数（A 股当日买入次日可卖）');return;}
+  btn.disabled=true;
+  try{
+   await api('/api/paper/orders','POST',{accountId:state.account.id,datasetId:ds.id,side:'sell',quantity:qty,feeBps:3,slippageBps:5,idempotencyKey:crypto.randomUUID()});
+   toast(`${sym} 已闪电卖出 ${qty} 股！`);
+   state.account=await api('/api/paper/accounts/'+state.account.id);showAccount();
+  }catch(e){toast(e.message);btn.disabled=false;}
+ });
+ root?.querySelectorAll('[data-pos-be]').forEach(btn=>btn.onclick=async ev=>{
+  ev.stopPropagation();btn.disabled=true;
+  const code=btn.dataset.posBe,qty=Number(btn.dataset.posQty||0),bePx=Number((Number(btn.dataset.posEntry)*1.002).toFixed(2));
+  try{
+   await api(`/api/paper/accounts/${state.account.id}/conditional-orders`,'POST',{symbol:code,orderType:'stop_loss',quantity:qty,triggerPrice:bePx,note:'🛡️ 一键保本止损单'});
+   toast(`🛡️ 已为 ${code} 挂出 ${bePx} 保本止损条件单！`);
+   await loadTerminalConditionals(state.account.id);
+  }catch(e){toast(e.message);}finally{btn.disabled=false;}
+ });
+}
 function startTerminalPoolUpdates(){
  const token=state.pageToken;if(terminalState.timerToken===token)return;terminalState.timerToken=token;
  const tick=async()=>{if(token!==state.pageToken||location.pathname!=='/paper'||!state.account){if(terminalState.timerToken===token)terminalState.timerToken=null;return;}try{await loadTerminalPool();await renderMarketFeedStatus();}catch(e){if($('#terminal-stock-pool'))$('#terminal-stock-pool').dataset.updateError=e.message;}if(token===state.pageToken)setTimeout(tick,5000);};setTimeout(tick,5000);

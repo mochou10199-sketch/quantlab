@@ -6,6 +6,31 @@ def _return_to_score(ret, scale=0.045):
     return round(max(0.0, min(100.0, 50.0 + math.tanh(ret / scale) * 45.0)), 2)
 
 
+def _adaptive_fusion(base_w, oos_metrics, l_ret, k_ret):
+    """ICIR-calibrated model weight + directional agreement conviction multiplier."""
+    w = max(0.0, min(1.0, float(base_w)))
+    if oos_metrics and isinstance(oos_metrics, dict):
+        icir = oos_metrics.get('rankIcir')
+        if isinstance(icir, (int, float)) and math.isfinite(icir):
+            if icir >= 1.2:
+                w = min(0.78, w + 0.12)
+            elif icir >= 0.8:
+                w = min(0.72, w + 0.06)
+            elif icir < 0.35:
+                w = max(0.40, w - 0.12)
+    raw = w * l_ret + (1.0 - w) * k_ret
+    if l_ret * k_ret > 0 and abs(l_ret) >= 0.0025 and abs(k_ret) >= 0.0025:
+        agreement = 'aligned'
+        mult = 1.08
+    elif l_ret * k_ret < 0 and abs(l_ret) >= 0.004 and abs(k_ret) >= 0.004:
+        agreement = 'divergent'
+        mult = 0.72
+    else:
+        agreement = 'neutral'
+        mult = 1.0
+    return round(w, 3), raw * mult, agreement
+
+
 class FusionEngine:
     def __init__(self, kronos, lgbm):
         self.kronos = kronos
@@ -36,11 +61,17 @@ class FusionEngine:
         if lgbm_res is None and kronos_res is None:
             raise RuntimeError('LightGBM 与 Kronos 均未能生成预测：' + '；'.join(warnings))
 
+        agreement = 'single_model'
         if lgbm_res is not None and kronos_res is not None:
-            w = max(0.0, min(1.0, float(lgbm_weight)))
-            fused_ret = w * lgbm_res['expectedReturn'] + (1.0 - w) * kronos_res['expectedReturn']
+            meta = getattr(self.lgbm, '_meta', {}).get(market) or {}
+            eff_w, fused_ret, agreement = _adaptive_fusion(
+                lgbm_weight, meta.get('oosMetrics'),
+                lgbm_res['expectedReturn'], kronos_res['expectedReturn'],
+            )
             mode = 'fusion'
-            weights = {'lgbm': round(w, 2), 'kronos': round(1.0 - w, 2)}
+            weights = {'lgbm': round(eff_w, 2), 'kronos': round(1.0 - eff_w, 2)}
+            if agreement == 'divergent':
+                warnings.append('LightGBM 与 Kronos 多空方向存在分歧，已自动下调融合预期幅度以控制误判风险')
         elif lgbm_res is not None:
             fused_ret = lgbm_res['expectedReturn']
             mode = 'lgbm_only'
@@ -62,6 +93,7 @@ class FusionEngine:
             'market': market,
             'symbol': symbol,
             'mode': mode,
+            'agreement': agreement,
             'horizon': horizon,
             'weights': weights,
             'fusedReturn': round(fused_ret, 6),
@@ -102,12 +134,13 @@ class FusionEngine:
         last_kronos = None
         active_mode = 'fusion' if (lgbm_preds is not None and kronos_map) else ('lgbm_only' if lgbm_preds is not None else 'kronos_only')
 
+        oos_m = meta.get('oosMetrics') if meta else None
         for i in range(60, n):
             if i in kronos_map:
                 last_kronos = kronos_map[i]
             l_val = float(lgbm_preds[i]) if lgbm_preds is not None and math.isfinite(float(lgbm_preds[i])) else None
             if l_val is not None and last_kronos is not None:
-                fused = w * l_val + (1.0 - w) * last_kronos
+                _, fused, _ = _adaptive_fusion(w, oos_m, l_val, last_kronos)
             elif l_val is not None:
                 fused = l_val
             elif last_kronos is not None:

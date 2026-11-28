@@ -273,3 +273,5 @@ progress{accent-color:var(--primary)}
 .btn-nuclear:hover:not(:disabled){background:#6e2430!important;border-color:#ff6068!important;color:#fff!important}
 .pro-cond-list{max-height:220px;overflow:auto;margin-top:10px}
 .pro-cond-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;border:1px solid var(--line);border-radius:4px;margin-bottom:6px;background:#0e161c;font-size:11px}
+#terminal-positions-slot th:nth-child(1){width:22%}#terminal-positions-slot th:nth-child(2){width:12%}#terminal-positions-slot th:nth-child(3){width:11%}#terminal-positions-slot th:nth-child(4){width:16%}#terminal-positions-slot th:nth-child(5){width:11%}#terminal-positions-slot th:nth-child(6){width:12%}#terminal-positions-slot th:nth-child(7){width:16%}
+.pos-quick-actions{white-space:nowrap!important}.pos-quick-actions button{padding:4px 6px!important;font-size:10px!important;margin-right:3px}
