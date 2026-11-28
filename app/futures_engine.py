@@ -118,8 +118,8 @@ def _ema(values, span):
     return out
 
 
-def evaluate_futures_bars(symbol, bars, funding_rate=0.0, flow=None, ai_pred=None):
-    """Strictly causal bidirectional (LONG / SHORT) evaluator fusing price, whale flow, OI & Kronos AI."""
+def evaluate_futures_bars(symbol, bars, funding_rate=0.0, flow=None, ai_pred=None, htf_trend=None):
+    """Strictly causal bidirectional (LONG / SHORT) evaluator fusing price, 4h MTF, whale flow, OI & Kronos AI."""
     if not bars or len(bars) < 35:
         return {
             'symbol': symbol,
@@ -252,6 +252,16 @@ def evaluate_futures_bars(symbol, bars, funding_rate=0.0, flow=None, ai_pred=Non
             short_pts += 6.5
             reasons.append(f'Kronos AI看跌({f_ret*100:+.1f}%)')
 
+    # Higher-Timeframe (4h) Trend Anchor: boost aligned trades, dampen counter-trend whipsaws
+    if htf_trend == 'BULL':
+        long_pts += 6.0
+        short_pts -= 5.0
+        reasons.append('4h大趋势多头共振')
+    elif htf_trend == 'BEAR':
+        short_pts += 6.0
+        long_pts -= 5.0
+        reasons.append('4h大趋势空头共振')
+
     if long_pts >= short_pts and long_pts >= 56.0:
         direction = 'LONG'
         score = min(99.0, round(long_pts, 1))
@@ -282,8 +292,168 @@ def evaluate_futures_bars(symbol, bars, funding_rate=0.0, flow=None, ai_pred=Non
         'ret3Pct': round(ret3 * 100.0, 2),
         'ret12Pct': round(ret12 * 100.0, 2),
         'flow': flow or {},
+        'htfTrend': htf_trend,
         'aiFusedReturn': ai_pred.get('fusedReturn') if isinstance(ai_pred, dict) else None,
         'reason': ' · '.join(reasons),
+    }
+
+
+def simulate_futures_backtest(symbol, bars, leverage=5, initial_balance=10000.0, config=None):
+    """Strictly causal bar-by-bar USDⓈ-M Perpetual Futures backtester (LONG & SHORT + Pyramid + Scale-Out + Liquidation)."""
+    if symbol not in FUTURES_UNIVERSE:
+        raise ValueError(f'不支持的合约标的：{symbol}')
+    if not bars or len(bars) < 50:
+        raise ValueError('历史 K 线不足 50 根，无法回测')
+    spec = FUTURES_UNIVERSE[symbol]
+    cfg = {**FUTURES_DEFAULTS, **(config or {})}
+    lev = max(1, min(50, int(leverage or 5)))
+    fee_rate = float(cfg.get('takerFeeBps', 4.0)) / 10000.0
+    slip_rate = 0.0003
+
+    wallet = float(initial_balance)
+    peak_eq = wallet
+    max_dd = 0.0
+    liquidations = 0
+    pos = None  # dict(side, qty, entry, margin, peak, pyramids, scaled)
+    orders_chron = []
+    trades_log = []
+    curve = []
+    first_close = float(bars[35]['close'])
+
+    def _liq_px(side, entry):
+        mmr = 0.005
+        return max(0.0, entry * (1.0 - 1.0 / lev + mmr)) if side == 'LONG' else entry * (1.0 + 1.0 / lev - mmr)
+
+    for i in range(35, len(bars) - 1):
+        hist = bars[:i + 1]
+        nxt = bars[i + 1]
+        open_nxt = float(nxt['open'])
+        high_nxt = float(nxt['high'])
+        low_nxt = float(nxt['low'])
+        close_nxt = float(nxt['close'])
+
+        sig = evaluate_futures_bars(symbol, hist)
+        atr = float(sig.get('atrPct') or 0.015)
+
+        # Intrabar liquidation check on held position during bar i+1
+        if pos is not None:
+            liq = _liq_px(pos['side'], pos['entry'])
+            hit_liq = (pos['side'] == 'LONG' and low_nxt <= liq) or (pos['side'] == 'SHORT' and high_nxt >= liq)
+            if hit_liq:
+                loss = pos['margin']
+                fee = liq * pos['qty'] * fee_rate
+                wallet = max(0.0, wallet - loss - fee)
+                liquidations += 1
+                orders_chron.append({'symbol': symbol, 'side': 'SELL' if pos['side'] == 'LONG' else 'BUY', 'position_side': pos['side'], 'reduce_only': 1, 'quantity': pos['qty'], 'price': liq, 'fee': fee, 'realized_pnl': -loss})
+                trades_log.append({'date': nxt['date'], 'action': 'LIQUIDATION', 'side': pos['side'], 'quantity': pos['qty'], 'price': round(liq, spec['priceDec']), 'netPnl': round(-loss - fee, 2), 'reason': '⚠️ 盘中触及强平价爆仓'})
+                pos = None
+
+        # Execute close / scale-out / pyramid / entry at next bar open based on bar i close signal
+        if pos is not None:
+            cur_c = float(hist[-1]['close'])
+            is_long = pos['side'] == 'LONG'
+            pos['peak'] = max(pos['peak'], cur_c) if is_long else min(pos['peak'], cur_c)
+            move = (cur_c / pos['entry'] - 1.0) if is_long else (pos['entry'] / cur_c - 1.0)
+            pk_move = (pos['peak'] / pos['entry'] - 1.0) if is_long else (pos['entry'] / pos['peak'] - 1.0)
+            pullback = (pos['peak'] - cur_c) / pos['peak'] if is_long else (cur_c - pos['peak']) / pos['peak']
+            roe_pct = move * lev * 100.0
+            hard_stop = float(cfg['atrStopMult']) * atr
+            trail_stop = min(float(cfg['trailingMult']) * atr, 1.2 * atr if pk_move >= 3.0 * atr else 9.0)
+
+            close_reason = None
+            if roe_pct <= -float(cfg['stopLossRoePct']):
+                close_reason = f'冷血硬止损 (-{cfg["stopLossRoePct"]}% ROE)'
+            elif move <= -hard_stop:
+                close_reason = 'ATR 破位冷血砍仓'
+            elif pk_move >= 1.4 * atr and pullback >= trail_stop:
+                close_reason = '棘轮移动锁利离场'
+            elif pos['scaled'] and move <= 0.0025:
+                close_reason = '半仓止盈后保本护盾离场'
+            elif pk_move >= 1.3 * atr and move <= 0.0015:
+                close_reason = '浮盈保本护盾离场'
+            elif sig['direction'] not in ('NEUTRAL', pos['side']) and sig['score'] >= float(cfg['entryScore']):
+                close_reason = f'趋势反转平仓 ({sig["direction"]})'
+
+            if close_reason:
+                fill_p = open_nxt * (1.0 - slip_rate if is_long else 1.0 + slip_rate)
+                mult = 1.0 if is_long else -1.0
+                pnl = (fill_p - pos['entry']) * pos['qty'] * mult
+                fee = fill_p * pos['qty'] * fee_rate
+                wallet = max(0.0, wallet + pnl - fee)
+                orders_chron.append({'symbol': symbol, 'side': 'SELL' if is_long else 'BUY', 'position_side': pos['side'], 'reduce_only': 1, 'quantity': pos['qty'], 'price': fill_p, 'fee': fee, 'realized_pnl': pnl})
+                trades_log.append({'date': nxt['date'], 'action': 'CLOSE', 'side': pos['side'], 'quantity': pos['qty'], 'price': round(fill_p, spec['priceDec']), 'netPnl': round(pnl - fee, 2), 'reason': close_reason})
+                pos = None
+            elif cfg.get('scaleOutEnabled', True) and not pos['scaled'] and move >= max(0.022, 2.2 * atr):
+                half_q = round_step(pos['qty'] * 0.5, spec['qtyStep'])
+                if half_q >= spec['minQty'] and (pos['qty'] - half_q) >= spec['minQty']:
+                    fill_p = open_nxt * (1.0 - slip_rate if is_long else 1.0 + slip_rate)
+                    mult = 1.0 if is_long else -1.0
+                    pnl = (fill_p - pos['entry']) * half_q * mult
+                    fee = fill_p * half_q * fee_rate
+                    wallet = max(0.0, wallet + pnl - fee)
+                    pos['margin'] *= (pos['qty'] - half_q) / pos['qty']
+                    pos['qty'] = round(pos['qty'] - half_q, 6)
+                    pos['scaled'] = True
+                    orders_chron.append({'symbol': symbol, 'side': 'SELL' if is_long else 'BUY', 'position_side': pos['side'], 'reduce_only': 1, 'quantity': half_q, 'price': fill_p, 'fee': fee, 'realized_pnl': pnl})
+                    trades_log.append({'date': nxt['date'], 'action': 'REDUCE_HALF', 'side': pos['side'], 'quantity': half_q, 'price': round(fill_p, spec['priceDec']), 'netPnl': round(pnl - fee, 2), 'reason': '💰 阶梯减半仓锁利'})
+            elif cfg.get('pyramidEnabled', True) and pos['pyramids'] < 1 and move >= max(0.012, 1.5 * atr) and sig['direction'] == pos['side']:
+                add_m = min(pos['margin'] * 0.45, max(0.0, wallet - pos['margin'] - wallet * float(cfg['reservePct']) / 100.0))
+                fill_p = open_nxt * (1.0 + slip_rate if is_long else 1.0 - slip_rate)
+                add_q = round_step((add_m * lev) / fill_p, spec['qtyStep'])
+                if add_q >= spec['minQty']:
+                    fee = add_q * fill_p * fee_rate
+                    wallet = max(0.0, wallet - fee)
+                    tot_q = pos['qty'] + add_q
+                    pos['entry'] = (pos['entry'] * pos['qty'] + fill_p * add_q) / tot_q
+                    pos['qty'] = round(tot_q, 6)
+                    pos['margin'] += (add_q * fill_p) / lev
+                    pos['pyramids'] += 1
+                    orders_chron.append({'symbol': symbol, 'side': 'BUY' if is_long else 'SELL', 'position_side': pos['side'], 'reduce_only': 0, 'quantity': add_q, 'price': fill_p, 'fee': fee, 'realized_pnl': 0.0})
+                    trades_log.append({'date': nxt['date'], 'action': 'PYRAMID', 'side': pos['side'], 'quantity': add_q, 'price': round(fill_p, spec['priceDec']), 'netPnl': None, 'reason': '⚡ 浮盈顺势滚仓加码'})
+
+        if pos is None and wallet >= 20.0 and sig['direction'] != 'NEUTRAL' and sig['score'] >= float(cfg['entryScore']):
+            d = sig['direction']
+            if d == 'LONG' or cfg.get('allowShort', True):
+                streak_m = analyze_futures_orders(orders_chron, initial_balance)['sizing']['multiplier']
+                alloc_m = min(wallet * float(cfg['marginPct']) / 100.0 * streak_m, wallet * (1.0 - float(cfg['reservePct']) / 100.0))
+                fill_p = open_nxt * (1.0 + slip_rate if d == 'LONG' else 1.0 - slip_rate)
+                qty = round_step((alloc_m * lev) / fill_p, spec['qtyStep'])
+                if qty >= spec['minQty']:
+                    fee = qty * fill_p * fee_rate
+                    wallet = max(0.0, wallet - fee)
+                    pos = {'side': d, 'qty': qty, 'entry': fill_p, 'margin': (qty * fill_p) / lev, 'peak': fill_p, 'pyramids': 0, 'scaled': False}
+                    orders_chron.append({'symbol': symbol, 'side': 'BUY' if d == 'LONG' else 'SELL', 'position_side': d, 'reduce_only': 0, 'quantity': qty, 'price': fill_p, 'fee': fee, 'realized_pnl': 0.0})
+                    trades_log.append({'date': nxt['date'], 'action': 'OPEN_' + d, 'side': d, 'quantity': qty, 'price': round(fill_p, spec['priceDec']), 'netPnl': None, 'reason': f'⚡ 点火开{"多" if d=="LONG" else "空"} ({sig["score"]}分)'})
+
+        upnl = 0.0
+        if pos is not None:
+            mult = 1.0 if pos['side'] == 'LONG' else -1.0
+            upnl = (close_nxt - pos['entry']) * pos['qty'] * mult
+        eq = max(0.0, wallet + upnl)
+        peak_eq = max(peak_eq, eq)
+        if peak_eq > 0:
+            max_dd = max(max_dd, (peak_eq - eq) / peak_eq)
+        curve.append({
+            'date': nxt['date'][:16].replace('T', ' '),
+            'equity': round(eq, 2),
+            'benchmark': round(initial_balance * (close_nxt / first_close), 2),
+        })
+
+    final_eq = curve[-1]['equity'] if curve else initial_balance
+    bench_eq = curve[-1]['benchmark'] if curve else initial_balance
+    return {
+        'symbol': symbol,
+        'barCount': len(bars),
+        'leverage': lev,
+        'initialBalance': initial_balance,
+        'finalEquity': final_eq,
+        'totalReturnPct': round((final_eq / initial_balance - 1.0) * 100.0, 2),
+        'benchmarkReturnPct': round((bench_eq / initial_balance - 1.0) * 100.0, 2),
+        'maxDrawdownPct': round(max_dd * 100.0, 2),
+        'liquidations': liquidations,
+        'analytics': analyze_futures_orders(orders_chron, initial_balance),
+        'curve': curve,
+        'trades': trades_log[-60:][::-1],
     }
 
 
@@ -687,13 +857,26 @@ class FuturesService:
             try:
                 bars = self.client.klines(sym, interval=interval, limit=80)
                 flow = self.client.institutional_flow(sym, period=interval)
+                htf_trend = None
+                if interval in ('5m', '15m', '1h'):
+                    try:
+                        h_bars = self.client.klines(sym, interval='4h', limit=60, cache_ttl=120.0)
+                        if len(h_bars) >= 30:
+                            hc = [float(x['close']) for x in h_bars]
+                            he20, he55 = _ema(hc, 20)[-1], _ema(hc, min(55, len(hc)))[-1]
+                            if hc[-1] > he20 > he55:
+                                htf_trend = 'BULL'
+                            elif hc[-1] < he20 < he55:
+                                htf_trend = 'BEAR'
+                    except Exception:
+                        htf_trend = None
                 ai_pred = None
                 if use_ai and len(bars) >= 35:
                     try:
                         ai_pred = ai_svc.predict('US', sym, bars, horizon=5, use_kronos=True, cache_ttl=90)
                     except Exception:
                         ai_pred = None
-                sig = evaluate_futures_bars(sym, bars, funding_rate=tk.get('fundingRate', 0.0), flow=flow, ai_pred=ai_pred)
+                sig = evaluate_futures_bars(sym, bars, funding_rate=tk.get('fundingRate', 0.0), flow=flow, ai_pred=ai_pred, htf_trend=htf_trend)
             except Exception:
                 sig = {'direction': 'NEUTRAL', 'score': 50.0, 'atrPct': 0.015, 'stopDistPct': 0.02, 'pyramidTriggerPct': 0.022, 'flow': {}, 'reason': '行情拉取受限'}
             return {**tk, 'signal': sig}
@@ -910,6 +1093,25 @@ class FuturesService:
     def api(self, handler, db, user, path, body):
         tenant = user['tenant_id']
         method = handler.command
+
+        if path == '/api/futures/backtest' and method == 'POST':
+            symbol = str(body.get('symbol') or 'BTCUSDT').upper()
+            interval = str(body.get('interval') or '15m')
+            if symbol not in FUTURES_UNIVERSE:
+                raise self.error(400, f'不支持的合约标的：{symbol}')
+            if interval not in ('5m', '15m', '1h', '4h', '1d'):
+                raise self.error(400, 'K 线周期仅支持 5m、15m、1h、4h、1d')
+            limit = max(80, min(500, int(body.get('limit') or 320)))
+            leverage = max(1, min(50, int(body.get('leverage') or 5)))
+            initial = max(100.0, min(1e7, float(body.get('initialBalance') or 10000.0)))
+            cfg = body.get('config') if isinstance(body.get('config'), dict) else {}
+            try:
+                bars = self.client.klines(symbol, interval=interval, limit=limit, cache_ttl=30.0)
+                res = simulate_futures_backtest(symbol, bars, leverage=leverage, initial_balance=initial, config=cfg)
+                res['interval'] = interval
+                return handler.response(200, res)
+            except Exception as exc:
+                raise self.error(503 if 'Binance' in str(exc) else 400, str(exc))
 
         if path == '/api/futures/radar' and method == 'GET':
             from urllib.parse import parse_qs, urlparse

@@ -293,7 +293,10 @@ async function renderFuturesTab(token) {
                   <span class="mono">大户 ${fl.topPositionRatio ?? '—'} · 吃单 <b class="${(fl.takerBuySellRatio || 1) >= 1.08 ? 'green' : ((fl.takerBuySellRatio || 1) <= 0.92 ? 'red' : '')}">${fl.takerBuySellRatio ?? '—'}</b></span>
                   <div class="mini-label">OI 持仓变化 ${fl.oiChangePct == null ? '—' : ((fl.oiChangePct >= 0 ? '+' : '') + fl.oiChangePct + '%')}</div>
                 </td>
-                <td><span class="badge ${dirCls}">${dirTxt} · ${s.score ?? 50}</span></td>
+                <td>
+                  <span class="badge ${dirCls}">${dirTxt} · ${s.score ?? 50}</span>
+                  ${s.htfTrend ? `<div class="mini-label">4h大势：${s.htfTrend === 'BULL' ? '<b class="green">多头 ↑</b>' : '<b class="red">空头 ↓</b>'}</div>` : ''}
+                </td>
                 <td>${((s.atrPct || 0) * 100).toFixed(2)}% / -${((s.stopDistPct || 0) * 100).toFixed(2)}%</td>
                 <td class="wrap">${escape(s.reason || '—')}</td>
                 <td>
@@ -307,6 +310,31 @@ async function renderFuturesTab(token) {
           </tbody>
         </table>
       </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>🧪 币安合约多空滚仓历史回测器（真实 K 线 · 强平风控验证）</h2>
+        <span class="pill">含浮盈滚仓 + 半仓锁利 + 盘中强平检测</span>
+      </div>
+      <p class="sub">上线实盘或调高杠杆倍数前，先拉取币安最近最多 500 根真实 K 线进行逐根因果回测，检验不同周期与杠杆下的盈亏比、回撤与是否会发生强平爆仓。</p>
+      <form id="f-bt-form">
+        <div class="form-grid">
+          <div class="field"><label for="fbt-sym">回测合约标的</label>
+            <select id="fbt-sym">${liveEngineState.radar.map(r => `<option value="${escape(r.symbol)}">${escape(r.symbol)} (${escape(r.name)})</option>`).join('')}</select>
+          </div>
+          <div class="field"><label for="fbt-iv">K 线周期</label>
+            <select id="fbt-iv"><option value="15m">15m（短线高频）</option><option value="1h" selected>1h（波段推荐）</option><option value="4h">4h（大趋势顺势）</option><option value="1d">1d（日线级别）</option></select>
+          </div>
+          ${field('fbt-lev', '杠杆倍数（x）', acc?.leverage || 5, 'number', 'min="1" max="50" step="1" required')}
+          ${field('fbt-bars', '回测 K 线根数（80-500）', 360, 'number', 'min="80" max="500" step="20" required')}
+          ${field('fbt-score', '开仓最低信号分', 65, 'number', 'min="52" max="90" step="0.5" required')}
+          ${field('fbt-roe', '单笔冷血止损 ROE（%）', 6, 'number', 'min="2" max="25" step="0.5" required')}
+        </div>
+        <div class="error" id="fbt-err"></div>
+        <button class="primary" type="submit">▷ 运行合约多空杠杆回测</button>
+      </form>
+      <div id="f-bt-result" style="margin-top:16px"></div>
     </section>
 
     ${acc ? `
@@ -377,6 +405,45 @@ async function renderFuturesTab(token) {
     renderFuturesTab(token);
   };
   $('#f-radar-refresh').onclick = () => renderFuturesTab(token);
+  if ($('#f-bt-form')) {
+    $('#f-bt-form').onsubmit = async e => {
+      e.preventDefault();
+      const btn = e.submitter;
+      btn.disabled = true;
+      btn.textContent = '正在拉取币安 K 线回测…';
+      try {
+        const r = await api('/api/futures/backtest', 'POST', {
+          symbol: $('#fbt-sym').value,
+          interval: $('#fbt-iv').value,
+          leverage: Number($('#fbt-lev').value),
+          limit: Number($('#fbt-bars').value),
+          config: {
+            entryScore: Number($('#fbt-score').value),
+            stopLossRoePct: Number($('#fbt-roe').value),
+          },
+        });
+        $('#fbt-err').textContent = '';
+        const anaBt = r.analytics || {};
+        $('#f-bt-result').innerHTML = `
+          <div class="stats">
+            ${stat('策略累计收益 (' + r.leverage + 'x)', (r.totalReturnPct >= 0 ? '+' : '') + r.totalReturnPct.toFixed(2) + '%', '期末净值 ' + money(r.finalEquity) + ' U（现货基准 ' + (r.benchmarkReturnPct >= 0 ? '+' : '') + r.benchmarkReturnPct.toFixed(2) + '%）', r.totalReturnPct >= 0 ? 'green' : 'red')}
+            ${stat('最大回撤 / 强平次数', r.maxDrawdownPct.toFixed(2) + '%', r.liquidations === 0 ? '✓ 0 次强平爆仓（风控达标）' : ('⚠️ 发生 ' + r.liquidations + ' 次爆仓，请调低杠杆'), r.liquidations === 0 ? 'green' : 'red')}
+            ${stat('盈亏比 / 总胜率', (anaBt.profitFactor ?? '—') + '', anaBt.winRate == null ? '暂无平仓' : ((anaBt.winRate * 100).toFixed(1) + '% (' + anaBt.winCount + '胜/' + anaBt.lossCount + '负)'))}
+            ${stat('多头胜率 / 空头胜率', (anaBt.longWinRate == null ? '—' : (anaBt.longWinRate * 100).toFixed(0) + '%') + ' / ' + (anaBt.shortWinRate == null ? '—' : (anaBt.shortWinRate * 100).toFixed(0) + '%'), '多单 ' + (anaBt.longTrades || 0) + ' 笔 · 空单 ' + (anaBt.shortTrades || 0) + ' 笔')}
+          </div>
+          <div class="legend"><span><i></i>全攻全守多空滚仓净值</span><span><i class="gray"></i>1x 现货持有基准</span></div>
+          <canvas id="f-bt-chart" class="chart" aria-label="合约多空滚仓回测净值曲线"></canvas>
+          ${(r.trades || []).length ? `<div class="table-scroll" style="max-height:220px;margin-top:12px"><table><thead><tr><th>时间</th><th>动作</th><th>方向</th><th>数量</th><th>成交价</th><th>净盈亏</th><th>原因</th></tr></thead><tbody>${r.trades.slice(0, 25).map(t => `<tr><td>${escape(t.date.slice(0, 16).replace('T', ' '))}</td><td>${escape(t.action)}</td><td>${escape(t.side)}</td><td>${t.quantity}</td><td>${t.price}</td><td class="${(t.netPnl || 0) > 0 ? 'green' : ((t.netPnl || 0) < 0 ? 'red' : '')}">${t.netPnl == null ? '—' : ((t.netPnl >= 0 ? '+' : '') + money(t.netPnl) + ' U')}</td><td>${escape(t.reason)}</td></tr>`).join('')}</tbody></table></div>` : ''}
+        `;
+        if (typeof plot === 'function') plot($('#f-bt-chart'), r.curve);
+      } catch (err) {
+        $('#fbt-err').textContent = err.message;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '▷ 运行合约多空杠杆回测';
+      }
+    };
+  }
 
   if (acc) {
     const confirmVal = () => $('#f-manual-confirm')?.value?.trim() || $('#fa-confirm')?.value?.trim() || undefined;

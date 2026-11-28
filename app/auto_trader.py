@@ -154,6 +154,25 @@ def _round_trip_cost(market, config):
     return (2.0 * float(config.get('feeBps', 3.0)) + 2.0 * float(config.get('slippageBps', 5.0)) + stamp_bps) / 10000.0
 
 
+def _liquidity_cap_budget(raw_bars, max_participation=0.02, retail_floor=150000.0):
+    """Cap single-order budget at 2% of 20-day average daily turnover (with retail floor) to prevent book sweep."""
+    try:
+        bars = json.loads(raw_bars) if isinstance(raw_bars, str) else (raw_bars or [])
+        if len(bars) < 20:
+            return None
+        turnovers = [
+            float(b['close']) * float(b['volume'])
+            for b in bars[-20:]
+            if b.get('close') and b.get('volume') and float(b['close']) > 0 and float(b['volume']) > 0
+        ]
+        if len(turnovers) < 12:
+            return None
+        adv20 = sum(turnovers) / len(turnovers)
+        return max(retail_floor, adv20 * max_participation)
+    except Exception:
+        return None
+
+
 def _return_map_from_bars(raw_bars, window=35):
     try:
         bars = json.loads(raw_bars) if isinstance(raw_bars, str) else (raw_bars or [])
@@ -885,6 +904,10 @@ class AutoTrader:
                     buy_reason+=f' · {sizing_info["label"]}'
                 eff_pos_pct=min(60.0,config['maxPositionPct']*size_scale)
                 budget=min(equity*eff_pos_pct/100,cash-equity*eff_reserve_pct/100)
+                ds_liq=db.execute('SELECT bars FROM datasets WHERE tenant_id=? AND symbol=? ORDER BY imported_at DESC LIMIT 1',(account['tenant_id'],symbol)).fetchone()
+                liq_cap=_liquidity_cap_budget(ds_liq['bars']) if ds_liq else None
+                if liq_cap is not None:
+                    budget=min(budget,liq_cap)
                 if ai_mode=='topk_rotation':
                     rk=stock.get('_rank');tw=stock.get('_targetWeight',0.0)
                     if rk is None or rk>config['maxPositions']:continue

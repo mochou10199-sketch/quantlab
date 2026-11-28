@@ -420,6 +420,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.server.autopilot.api(self,db,user,path,body)
             if path.startswith('/api/paper/accounts/') and any(seg in path for seg in ('/conditional-orders', '/flatten', '/analytics')):
                 return self.server.autopilot.pro_api(self, db, user, path, body)
+            if path == '/api/command/overview' and self.command == 'GET':
+                return self.command_overview(db, user)
             if path == '/api/performance' and self.command == 'GET':
                 return self.response(200, self.server.timings.summary(user['tenant_id']))
             if path.startswith('/api/live/'):
@@ -433,6 +435,113 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith('/api/ai/'):
                 return self.ai_routes(db, user, path, body)
             self.quant_routes(db, user, path, body)
+
+    def command_overview(self, db, user):
+        tenant = user['tenant_id']
+        # 1. Spot / Paper accounts summary
+        spot_accounts = []
+        active_autopilots = 0
+        for acc in db.execute('SELECT * FROM paper_accounts WHERE tenant_id=? ORDER BY created_at DESC', (tenant,)).fetchall():
+            pos_rows = db.execute('SELECT symbol,quantity,cost FROM paper_positions WHERE account_id=? AND quantity>0', (acc['id'],)).fetchall()
+            mkt_val = 0.0
+            for pr in pos_rows:
+                parts = pr['symbol'].split(':', 1)
+                q = self.server.live.fresh_quote(db, *parts) if (len(parts) == 2 and getattr(self.server, 'live', None)) else None
+                px = float(q['price']) if q and q.get('price') else (pr['cost'] / max(1, pr['quantity']))
+                mkt_val += px * pr['quantity']
+            ctrl = db.execute('SELECT enabled,status,config FROM paper_autopilot WHERE account_id=?', (acc['id'],)).fetchone()
+            en = bool(ctrl and ctrl['enabled'])
+            if en:
+                active_autopilots += 1
+            eq = float(acc['cash']) + mkt_val
+            spot_accounts.append({
+                'id': acc['id'],
+                'name': acc['name'],
+                'currency': acc['currency'],
+                'equity': round(eq, 2),
+                'returnPct': round((eq / max(1.0, float(acc['initial_cash'])) - 1.0) * 100.0, 2),
+                'positionsCount': len(pos_rows),
+                'autopilotEnabled': en,
+                'aiMode': json.loads(ctrl['config']).get('aiMode', 'potential') if ctrl else 'potential',
+            })
+        open_cond_count = db.execute("SELECT count(*) FROM paper_conditional_orders WHERE tenant_id=? AND status='open'", (tenant,)).fetchone()[0]
+
+        # 2. Futures accounts summary
+        futures_accounts = []
+        if getattr(self.server, 'futures', None):
+            try:
+                f_rows = db.execute('SELECT * FROM futures_accounts WHERE tenant_id=? ORDER BY created_at DESC', (tenant,)).fetchall()
+                if f_rows:
+                    try:
+                        live_map = self.server.futures.client.public_market_map(cache_ttl=10.0)
+                    except Exception:
+                        live_map = {}
+                    for fr in f_rows:
+                        sn = self.server.futures._account_snapshot(db, fr, live_map=live_map)
+                        futures_accounts.append({
+                            'id': sn['id'],
+                            'name': sn['name'],
+                            'mode': sn['mode'],
+                            'leverage': sn['leverage'],
+                            'equity': sn['equity'],
+                            'returnPct': sn['totalReturnPct'],
+                            'unrealizedPnl': sn['unrealizedPnl'],
+                            'positionsCount': len(sn['positions']),
+                            'autopilotEnabled': sn['autopilotEnabled'],
+                        })
+            except Exception:
+                pass
+        f_cond_count = db.execute("SELECT count(*) FROM futures_conditional_orders WHERE tenant_id=? AND status='open'", (tenant,)).fetchone()[0]
+        qmt_active_count = db.execute('SELECT count(*) FROM qmt_mirror_bindings WHERE tenant_id=? AND enabled=1', (tenant,)).fetchone()[0]
+
+        # 3. Three-market Macro Regime & Full-Market AI Top 3 Leaders
+        regimes = {}
+        top_leaders = {}
+        bench_names = {'CN': '沪深 300', 'HK': '恒生指数', 'US': '标普 500'}
+        for m in ('CN', 'HK', 'US'):
+            reg = self.server.autopilot.market_regime(m) if getattr(self.server, 'autopilot', None) else {'regime': 'bull', 'exposureCap': 1.0}
+            # Fallback direct panel read if AI daemon is lazy/idle so index numbers always display
+            if 'indexClose' not in reg:
+                try:
+                    p_file = ROOT.parent / 'runtime' / 'ai_models' / 'panels' / f'{m}_5y.json'
+                    if p_file.exists():
+                        b_bars = (json.loads(p_file.read_text(encoding='utf-8')).get('benchmark') or {}).get('bars') or []
+                        cs = [float(b['close']) for b in b_bars[-25:] if b.get('close')]
+                        if len(cs) >= 20:
+                            lc, m20 = cs[-1], sum(cs[-20:]) / 20.0
+                            r5 = (lc / cs[-6] - 1.0) if len(cs) >= 6 else 0.0
+                            rg = 'defensive' if (lc < m20 * 0.97 and r5 <= -0.04) else ('caution' if (lc < m20 and r5 <= -0.015) else 'bull')
+                            reg = {'regime': rg, 'exposureCap': 0.45 if rg == 'defensive' else (0.70 if rg == 'caution' else 1.0), 'indexClose': round(lc, 2), 'ma20': round(m20, 2), 'ret5': round(r5, 4)}
+                except Exception:
+                    pass
+            regimes[m] = {'benchmarkName': bench_names[m], **reg}
+
+            leaders = []
+            if getattr(self.server, 'potential', None):
+                ai_map, ai_total, ai_as_of = self.server.potential.ai_rankings_map(m)
+                if ai_map:
+                    top_syms = sorted(ai_map.keys(), key=lambda s: ai_map[s]['rank'])[:3]
+                    for sym in top_syms:
+                        st = db.execute('SELECT name FROM market_stocks WHERE market=? AND symbol=?', (m, sym)).fetchone()
+                        leaders.append({
+                            'symbol': sym,
+                            'name': st['name'] if st else sym,
+                            'rank': ai_map[sym]['rank'],
+                            'total': ai_total,
+                            'score': ai_map[sym]['score'],
+                            'asOfDate': ai_as_of,
+                        })
+            top_leaders[m] = leaders
+
+        return self.response(200, {
+            'spotAccounts': spot_accounts,
+            'activeSpotAutopilots': active_autopilots,
+            'openConditionalOrders': open_cond_count + f_cond_count,
+            'futuresAccounts': futures_accounts,
+            'qmtActiveMirrors': qmt_active_count,
+            'marketRegimes': regimes,
+            'aiTopLeaders': top_leaders,
+        })
 
     def ai_routes(self, db, user, path, body):
         tenant = user['tenant_id']
@@ -601,14 +710,14 @@ class Handler(BaseHTTPRequestHandler):
                 bars_list = json.loads(dataset['bars'])
                 params = body.get('parameters', {}) or {}
                 ai_signals = None
-                if params.get('strategy') in ('ai_fusion', 'ai_lgbm'):
-                    default_th = 0.002 if params.get('strategy') == 'ai_lgbm' else 0.008
+                if params.get('strategy') in ('ai_fusion', 'ai_lgbm', 'turbo_offense'):
+                    default_th = 0.002 if params.get('strategy') == 'ai_lgbm' else (0.006 if params.get('strategy') == 'turbo_offense' else 0.008)
                     try:
                         ai_signals = self.server.ai.backtest_signals(
                             market=dataset['market'],
                             bars=bars_list,
                             horizon=int(params.get('aiHorizon', 5)),
-                            use_kronos=(params.get('strategy') == 'ai_fusion'),
+                            use_kronos=(params.get('strategy') in ('ai_fusion', 'turbo_offense')),
                             lgbm_weight=float(params.get('aiLgbmWeight', 0.6)),
                             buy_threshold=float(params.get('aiBuyThreshold', default_th)),
                             sell_threshold=float(params.get('aiSellThreshold', -default_th)),
