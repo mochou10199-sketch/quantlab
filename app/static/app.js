@@ -91,28 +91,29 @@ async function dashboard(){
     const fEq=(ov.futuresAccounts||[]).reduce((s,x)=>s+Number(x.equity||0),0);
     const fUpnl=(ov.futuresAccounts||[]).reduce((s,x)=>s+Number(x.unrealizedPnl||0),0);
     const fAuto=(ov.futuresAccounts||[]).filter(x=>x.autopilotEnabled).length;
-    const regBadge=r=>r==='bull'?'<span class="badge confirmed">多头满火力 100%</span>':(r==='caution'?'<span class="badge waiting_confirmation">震荡降仓 70%</span>':'<span class="badge failed">熊市防守 45%</span>');
+    const regBadge=r=>r==='super_bull'?'<span class="badge confirmed">🔥 主升狂暴 112%</span>':(r==='bull'?'<span class="badge confirmed">多头满火力 100%</span>':(r==='caution'?'<span class="badge waiting_confirmation">震荡降仓 70%</span>':'<span class="badge failed">冰点防守 40%</span>'));
     $('#command-overview-slot').innerHTML=`
       <div class="stats">
-        ${stat('股票工作区账户', (ov.spotAccounts?.length||0)+' 个账户', '运行中自动机 '+ov.activeSpotAutopilots+' 个 · 盯盘条件单 '+ov.openConditionalOrders+' 笔')}
+        ${stat('股票工作区账户', (ov.spotAccounts?.length||0)+' 个账户', '运行中自动机 '+ov.activeSpotAutopilots+' 个 · 条件单 '+ov.openConditionalOrders+' 笔 · TWAP '+(ov.activeTwapPlans||0)+' 笔')}
         ${stat('7×24h 永续合约总净值', money(fEq)+' USDT', '未实现盈亏 '+(fUpnl>=0?'+':'')+money(fUpnl)+' U · 自动滚仓 '+fAuto+' 个', fUpnl>=0?'green':'red')}
-        ${stat('A 股 MiniQMT 实盘跟单', ov.qmtActiveMirrors+' 个镜像在线', ov.qmtActiveMirrors?'Autopilot 成交实时同步券商端':'可在合约与实盘页绑定')}
+        ${stat('A 股实盘跟单 & 战情哨兵', ov.qmtActiveMirrors+' 个QMT镜像 / '+(ov.enabledWebhooks||0)+' 个告警群', '支持飞书 · 钉钉 · 企微 · Telegram 7×24h 推送')}
         ${stat('全市场 AI 选股引擎', '13,926 股就绪', 'A股 5,345 · 港股 2,761 · 美股 5,820')}
       </div>
       <div class="grid">
         <section class="panel">
-          <div class="panel-head"><h2>🌡️ 三大市场指数牛熊温度计（自动风控仓位锚）</h2><span class="pill">5年基准日线实时计算</span></div>
+          <div class="panel-head"><h2>🌡️ 四阶段牛熊温度计 & 市场赚钱宽度（自动仓位总闸门）</h2><span class="pill">指数趋势 + 涨跌家数宽度共振</span></div>
           <div class="table-scroll">
             <table>
-              <thead><tr><th>市场 / 基准指数</th><th>最新收盘</th><th>20日均线 (MA20)</th><th>近5日涨跌</th><th>宏观状态 & 自动仓位上限</th></tr></thead>
+              <thead><tr><th>市场 / 基准指数</th><th>最新收盘 / MA20</th><th>近5日涨跌</th><th>市场赚钱宽度</th><th>宏观状态 & 火力系数</th></tr></thead>
               <tbody>
                 ${['CN','HK','US'].map(m=>{
                   const rg=(ov.marketRegimes||{})[m]||{};
+                  const br=rg.breadth!=null?(rg.breadth*100).toFixed(0)+'% 上涨':'日线评估';
                   return `<tr>
                     <td><strong>${m} · ${escape(rg.benchmarkName||m)}</strong></td>
-                    <td class="mono">${rg.indexClose!=null?money(rg.indexClose):'—'}</td>
-                    <td class="mono">${rg.ma20!=null?money(rg.ma20):'—'}</td>
+                    <td class="mono">${rg.indexClose!=null?money(rg.indexClose):'—'}<div class="mini-label">MA20 ${rg.ma20!=null?money(rg.ma20):'—'}</div></td>
                     <td class="${(rg.ret5||0)>=0?'green':'red'}">${rg.ret5!=null?((rg.ret5>=0?'+':'')+(rg.ret5*100).toFixed(2)+'%'):'—'}</td>
+                    <td>${escape(br)}</td>
                     <td>${regBadge(rg.regime||'bull')}</td>
                   </tr>`;
                 }).join('')}
@@ -121,22 +122,118 @@ async function dashboard(){
           </div>
         </section>
         <section class="panel">
-          <div class="panel-head"><h2>🏆 今日全市场 AI 排名 Top 3 冠军榜</h2><a data-nav href="/stocks">查看完整榜单 →</a></div>
+          <div class="panel-head"><h2>🔥 主线领涨板块猎手 & AI Top 3 冠军榜</h2><a data-nav href="/stocks">全市场榜单 →</a></div>
           <div class="table-scroll">
             <table>
-              <thead><tr><th>市场</th><th>Top 1 龙头</th><th>Top 2</th><th>Top 3</th></tr></thead>
+              <thead><tr><th>市场</th><th>最强资金主线赛道（领涨先锋）</th><th>AI 横截面 Top 1</th><th>AI Top 2</th></tr></thead>
               <tbody>
                 ${['CN','HK','US'].map(m=>{
                   const ls=((ov.aiTopLeaders||{})[m])||[];
-                  return `<tr><td><strong>${m}</strong></td>${[0,1,2].map(i=>ls[i]?`<td><strong>${escape(ls[i].name)}</strong><div class="mini-label">${escape(ls[i].symbol)} · AI ${ls[i].score}分</div></td>`:'<td>—</td>').join('')}</tr>`;
+                  const secs=((ov.sectorLeaders||{})[m])||[];
+                  const secHtml=secs[0]?`<strong>🔥 ${escape(secs[0].sector)}</strong> <span class="pill">${secs[0].heatScore}热度</span><div class="mini-label">先锋 ${escape(secs[0].leader?.name||'')} (${secs[0].leader?.changePct>=0?'+':''}${secs[0].leader?.changePct??0}%)</div>`:'<span class="mini-label">等待盘口报价聚合</span>';
+                  return `<tr><td><strong>${m}</strong></td><td>${secHtml}</td>${[0,1].map(i=>ls[i]?`<td><strong>${escape(ls[i].name)}</strong><div class="mini-label">${escape(ls[i].symbol)} · AI ${ls[i].score}分</div></td>`:'<td>—</td>').join('')}</tr>`;
                 }).join('')}
               </tbody>
             </table>
           </div>
         </section>
+      </div>
+      <div class="grid">
+        <section class="panel">
+          <div class="panel-head"><h2>🌪️ 极端行情组合压力测试仪（闪崩 / 黑天鹅强平安全垫推演）</h2><span class="pill">现货 + 杠杆合约联合推演</span></div>
+          <form id="cmd-stress-form" style="margin-bottom:10px">
+            <div class="form-grid">
+              <div class="field"><label for="st-scenario">压力冲击剧本</label>
+                <select id="st-scenario">
+                  <option value="flash_crash_10">全市场闪崩 -10%（股票 -10% / 加密合约 -12%）</option>
+                  <option value="black_swan_20">流动性黑天鹅 -20%（股票 -15% / 加密合约 -22%）</option>
+                  <option value="short_squeeze_15">极端逼空暴涨 +15%（检验空头强平风险）</option>
+                  <option value="custom">自定义冲击幅度（%）</option>
+                </select>
+              </div>
+              ${field('st-custom', '自定义冲击幅度（%，仅自定义剧本生效）', -12, 'number', 'min="-50" max="50" step="1"')}
+            </div>
+            <button type="submit" class="primary">▷ 一键推演组合抗冲击能力</button>
+          </form>
+          <div id="cmd-stress-result"><p class="sub">点击上方按钮，即时演算当前全部股票模拟盘与币安永续合约仓位在极端行情下的净值回撤与强平距离。</p></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>🔔 7×24h 手机战情 Webhook 推送中心</h2><span class="pill">飞书 · 钉钉 · 企微 · Telegram</span></div>
+          <form id="cmd-wh-form">
+            <div class="form-grid">
+              ${field('wh-name', '机器人备注名', '主力实盘飞书群', 'text', 'required maxlength="50"')}
+              <div class="field"><label for="wh-chan">推送渠道</label>
+                <select id="wh-chan">
+                  <option value="feishu">飞书群机器人 (Feishu)</option>
+                  <option value="dingtalk">钉钉群机器人 (DingTalk)</option>
+                  <option value="wecom">企业微信机器人 (WeCom)</option>
+                  <option value="telegram">Telegram Bot</option>
+                  <option value="webhook">通用 JSON Webhook</option>
+                </select>
+              </div>
+              ${field('wh-url', 'Webhook 地址（加密存储 · 脱敏展示）', '', 'password', 'required autocomplete="off" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."')}
+            </div>
+            <div class="toolbar">
+              <button type="submit">保存告警通道</button>
+              <button type="button" id="wh-test-btn">📡 发送测试战报</button>
+            </div>
+            <div class="error" id="wh-err"></div>
+          </form>
+          <div id="cmd-wh-list" style="margin-top:8px"></div>
+        </section>
       </div>`;
+    bindCommandRiskAndAlerts(token);
   }catch(e){
     if($('#command-overview-slot'))$('#command-overview-slot').innerHTML='';
+  }
+}
+
+async function bindCommandRiskAndAlerts(token){
+  const loadWh=async()=>{
+    const box=$('#cmd-wh-list');if(!box)return;
+    try{
+      const r=await api('/api/alerts/webhooks');
+      if(token!==state.pageToken||!$('#cmd-wh-list'))return;
+      const hooks=r.webhooks||[],logs=r.deliveries||[];
+      box.innerHTML=(hooks.length?`<div class="table-scroll" style="max-height:140px"><table><thead><tr><th>名称 / 渠道</th><th>脱敏地址</th><th>操作</th></tr></thead><tbody>${hooks.map(h=>`<tr><td><strong>${escape(h.name)}</strong> <span class="pill">${escape(h.channel)}</span></td><td class="mono">${escape(h.urlMasked)}</td><td><button type="button" data-wh-del="${escape(h.id)}">移除</button></td></tr>`).join('')}</tbody></table></div>`:'<p class="footer-note">暂未配置战情推送机器人。录入后重仓点火、轧空狙击、风控熔断将自动推送到手机。</p>')+
+      (logs.length?`<div class="mini-label" style="margin-top:6px">最近战报投递：${escape(logs[0].title)} — <b>${escape(logs[0].status)}</b></div>`:'');
+      box.querySelectorAll('[data-wh-del]').forEach(b=>b.onclick=async()=>{await api('/api/alerts/webhooks/'+encodeURIComponent(b.dataset.whDel)+'/delete','POST',{});toast('告警通道已移除');loadWh();});
+    }catch{}
+  };
+  loadWh();
+  if($('#cmd-wh-form')){
+    $('#cmd-wh-form').onsubmit=async e=>{
+      e.preventDefault();
+      try{
+        await api('/api/alerts/webhooks','POST',{name:$('#wh-name').value.trim(),channel:$('#wh-chan').value,url:$('#wh-url').value.trim()});
+        $('#wh-url').value='';$('#wh-err').textContent='';toast('🔔 7×24h 战情告警通道已加密保存！');loadWh();
+      }catch(err){$('#wh-err').textContent=err.message;}
+    };
+  }
+  if($('#wh-test-btn')){
+    $('#wh-test-btn').onclick=async()=>{
+      try{
+        const r=await api('/api/alerts/test','POST',{});
+        toast(r.results?.length?('已向 '+r.results.length+' 个通道发送测试战报！'):'请先添加至少 1 个 Webhook 通道');
+        loadWh();
+      }catch(err){toast(err.message);}
+    };
+  }
+  if($('#cmd-stress-form')){
+    $('#cmd-stress-form').onsubmit=async e=>{
+      e.preventDefault();
+      const box=$('#cmd-stress-result');if(!box)return;
+      try{
+        const r=await api('/api/risk/stress-test','POST',{scenario:$('#st-scenario').value,customShockPct:Number($('#st-custom').value)});
+        const sp=r.spotSummary||{},fu=r.futuresSummary||{},risks=fu.atRiskPositions||[];
+        box.innerHTML=`
+          <div class="stats" style="margin-top:8px">
+            ${stat('股票组合冲击后总净值', money(sp.equityAfter), '净值变动 '+(sp.pnlImpact>=0?'+':'')+money(sp.pnlImpact), sp.pnlImpact>=0?'green':'red')}
+            ${stat('合约组合冲击后总净值', money(fu.equityAfter)+' U', '净值变动 '+(fu.pnlImpact>=0?'+':'')+money(fu.pnlImpact)+' U · 强平风险仓位 '+risks.length+' 个', risks.some(x=>x.wouldLiquidate)?'red':'green')}
+          </div>
+          <div class="notice ${risks.some(x=>x.wouldLiquidate)?'warn':''}" style="margin-top:8px">${(r.recommendations||[]).map(x=>escape(x)).join('<br>')}</div>`;
+      }catch(err){box.innerHTML=`<div class="error">${escape(err.message)}</div>`;}
+    };
   }
 }
 

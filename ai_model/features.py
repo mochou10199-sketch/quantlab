@@ -112,3 +112,24 @@ def bars_frame(bars):
     df['date'] = pd.to_datetime(df['date'])
     df = df.sort_values('date').drop_duplicates('date').set_index('date')
     return df[['open', 'high', 'low', 'close', 'volume']].astype(float)
+
+
+def leader_resonance_factors(bars, sector_avg_chg_pct=0.0, sector_up_ratio=0.5):
+    """Strictly causal Turnover Surge + Sector Relative Strength alpha diagnostics (preserving 158 LightGBM columns)."""
+    df = bars_frame(bars)
+    if len(df) < 20:
+        return {'volSurge5': 1.0, 'rs20': 0.0, 'sectorAlpha': 0.0}
+    c = df['close']
+    v = df['volume']
+    vol5 = float(v.iloc[-5:].mean())
+    vol20 = float(v.iloc[-20:].mean()) + EPS
+    vol_surge = vol5 / vol20
+    ret5_pct = float((c.iloc[-1] / (c.iloc[-6] + EPS) - 1.0) * 100.0) if len(c) >= 6 else 0.0
+    rel_strength = ret5_pct - float(sector_avg_chg_pct)
+    sec_alpha = (float(sector_avg_chg_pct) * 0.0008) + ((float(sector_up_ratio) - 0.5) * 0.004) + (0.002 if vol_surge >= 1.35 and rel_strength > 0 else 0.0)
+    return {
+        'volSurge5': round(vol_surge, 3),
+        'ret5Pct': round(ret5_pct, 2),
+        'relativeStrengthPct': round(rel_strength, 2),
+        'sectorAlpha': round(max(-0.012, min(0.015, sec_alpha)), 5),
+    }

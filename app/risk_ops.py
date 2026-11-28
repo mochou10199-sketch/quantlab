@@ -1,0 +1,638 @@
+"""QuantLab Institutional Risk Ops, Multi-Channel Webhook Alerts, Portfolio Stress Test & TWAP Smart Execution.
+
+Provides:
+1. 7x24h Webhook Alert Center (Feishu / DingTalk / WeCom / Telegram / Generic JSON) with masked secrets & delivery logs
+2. Portfolio Extreme Crash & Liquidation Buffer Stress Tester (Spot + Leveraged Perpetual Futures)
+3. TWAP / Dynamic Slippage-Protected Sliced Execution Engine across Paper Stocks, MiniQMT, and Binance Futures.
+"""
+import hashlib
+import json
+import math
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+
+import trading_rules as trading
+from futures_engine import FUTURES_UNIVERSE, round_step
+from qmt_gateway import validate_cn_lot
+
+ALERT_CHANNELS = {'feishu', 'dingtalk', 'wecom', 'telegram', 'webhook'}
+ALERT_CATEGORIES = {'fill', 'risk', 'squeeze', 'reconcile', 'system'}
+
+STRESS_SCENARIOS = {
+    'flash_crash_10': {
+        'id': 'flash_crash_10',
+        'label': '全市场闪崩 -10%（股票 -10% / 加密合约 -12%）',
+        'stockShock': -0.10,
+        'cryptoShock': -0.12,
+        'volMultiplier': 2.0,
+    },
+    'black_swan_20': {
+        'id': 'black_swan_20',
+        'label': '流动性黑天鹅 -20%（股票跌停潮 -15% / 加密合约 -22%）',
+        'stockShock': -0.15,
+        'cryptoShock': -0.22,
+        'volMultiplier': 3.0,
+    },
+    'short_squeeze_15': {
+        'id': 'short_squeeze_15',
+        'label': '极端逼空暴涨 +15%（检验空头爆仓风险与多头进攻弹性）',
+        'stockShock': 0.12,
+        'cryptoShock': 0.15,
+        'volMultiplier': 1.8,
+    },
+}
+
+
+def iso_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def mask_webhook_url(url):
+    u = str(url or '').strip()
+    try:
+        p = urllib.parse.urlparse(u)
+        tail = u[-4:] if len(u) >= 8 else '***'
+        return f'{p.scheme}://{p.netloc}/***{tail}'
+    except Exception:
+        return '***'
+
+
+def validate_webhook_url(url):
+    u = str(url or '').strip()
+    parsed = urllib.parse.urlparse(u)
+    if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+        raise ValueError('Webhook 地址必须以 http:// 或 https:// 开头')
+    host = (parsed.hostname or '').lower()
+    if host.startswith('169.254.') or host in ('metadata.google.internal', '0.0.0.0'):
+        raise ValueError('禁止使用内网元数据地址作为 Webhook 目标')
+    return u
+
+
+def format_channel_payload(channel, category, title, message, detail=None):
+    header = f'⚡【QuantLab 战情中心 · {category.upper()}】{title}'
+    full_text = f'{header}\n{message}'
+    if channel == 'feishu':
+        return {'msg_type': 'text', 'content': {'text': full_text}}
+    if channel in ('dingtalk', 'wecom'):
+        return {'msgtype': 'text', 'text': {'content': full_text}}
+    if channel == 'telegram':
+        return {'text': full_text}
+    return {
+        'source': 'QuantLab',
+        'category': category,
+        'title': title,
+        'message': message,
+        'detail': detail or {},
+        'timestamp': iso_now(),
+    }
+
+
+class RiskOpsService:
+    def __init__(self, server, error_cls):
+        self.server = server
+        self.store = server.store
+        self.error = error_cls
+        self.twap_wakeup = threading.Event()
+
+    # -------------------- 1. Multi-Channel Webhook Alerts --------------------
+    def dispatch_alert(self, tenant, category, title, message, detail=None, webhook_id=None, force=False):
+        with self.store.db() as db:
+            if webhook_id:
+                hooks = db.execute(
+                    'SELECT * FROM alert_webhooks WHERE tenant_id=? AND id=?',
+                    (tenant, webhook_id),
+                ).fetchall()
+            else:
+                hooks = db.execute(
+                    'SELECT * FROM alert_webhooks WHERE tenant_id=? AND enabled=1',
+                    (tenant,),
+                ).fetchall()
+
+        results = []
+        for h in hooks:
+            events = json.loads(h['events_json'] or '[]')
+            if not force and not webhook_id and events and category not in events and 'all' not in events:
+                continue
+            payload = format_channel_payload(h['channel'], category, title, message, detail=detail)
+            data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+            req = urllib.request.Request(
+                h['url_encrypted'],
+                data=data,
+                method='POST',
+                headers={'Content-Type': 'application/json; charset=utf-8', 'User-Agent': 'QuantLab-AlertBot/1.0'},
+            )
+            status_str = 'sent'
+            try:
+                with urllib.request.urlopen(req, timeout=4.0) as resp:
+                    code = getattr(resp, 'status', 200)
+                    if code >= 400:
+                        status_str = f'http_{code}'
+            except Exception as exc:
+                status_str = f'failed: {str(exc)[:80]}'
+            with self.store.db() as db:
+                db.execute(
+                    'INSERT INTO alert_deliveries(tenant_id,webhook_id,category,title,message,status,created_at) VALUES(?,?,?,?,?,?,?)',
+                    (tenant, h['id'], category, title[:120], message[:500], status_str, iso_now()),
+                )
+            results.append({'webhookId': h['id'], 'name': h['name'], 'channel': h['channel'], 'status': status_str})
+        return results
+
+    def notify_async(self, tenant, category, title, message, detail=None):
+        def _worker():
+            try:
+                self.dispatch_alert(tenant, category, title, message, detail=detail)
+            except Exception:
+                pass
+        threading.Thread(target=_worker, daemon=True, name='quantlab-alert').start()
+
+    # -------------------- 2. Portfolio Stress Tester --------------------
+    def run_stress_test(self, db, tenant, scenario_key='flash_crash_10', custom_shock_pct=None):
+        if scenario_key == 'custom' and custom_shock_pct is not None:
+            s_val = max(-0.50, min(0.50, float(custom_shock_pct) / 100.0))
+            scen = {
+                'id': 'custom',
+                'label': f'自定义冲击情景（股票 {s_val*100:+.1f}% / 合约 {s_val*120:+.1f}%）',
+                'stockShock': s_val,
+                'cryptoShock': max(-0.65, min(0.65, s_val * 1.2)),
+                'volMultiplier': 2.0 if abs(s_val) >= 0.08 else 1.3,
+            }
+        else:
+            scen = STRESS_SCENARIOS.get(scenario_key) or STRESS_SCENARIOS['flash_crash_10']
+
+        spot_results = []
+        total_spot_before = 0.0
+        total_spot_after = 0.0
+        for acc in db.execute('SELECT * FROM paper_accounts WHERE tenant_id=? ORDER BY created_at DESC', (tenant,)).fetchall():
+            pos_rows = db.execute('SELECT symbol,quantity,cost FROM paper_positions WHERE account_id=? AND quantity>0', (acc['id'],)).fetchall()
+            mkt_val = 0.0
+            shocked_val = 0.0
+            for pr in pos_rows:
+                parts = pr['symbol'].split(':', 1)
+                q = self.server.live.fresh_quote(db, *parts) if (len(parts) == 2 and getattr(self.server, 'live', None)) else None
+                px = float(q['price']) if (q and q.get('price')) else (float(pr['cost']) / max(1, int(pr['quantity'])))
+                cur_v = px * int(pr['quantity'])
+                mkt_val += cur_v
+                shocked_val += cur_v * (1.0 + scen['stockShock'])
+            eq_before = float(acc['cash']) + mkt_val
+            eq_after = max(0.0, float(acc['cash']) + shocked_val)
+            total_spot_before += eq_before
+            total_spot_after += eq_after
+            spot_results.append({
+                'accountId': acc['id'],
+                'name': acc['name'],
+                'currency': acc['currency'],
+                'positionsCount': len(pos_rows),
+                'equityBefore': round(eq_before, 2),
+                'equityAfter': round(eq_after, 2),
+                'pnlImpact': round(eq_after - eq_before, 2),
+                'impactPct': round((eq_after / max(1.0, eq_before) - 1.0) * 100.0, 2),
+            })
+
+        futures_results = []
+        at_risk_positions = []
+        total_fut_before = 0.0
+        total_fut_after = 0.0
+        live_map = {}
+        if getattr(self.server, 'futures', None):
+            try:
+                live_map = self.server.futures.client.public_market_map(cache_ttl=10.0)
+            except Exception:
+                live_map = {}
+            for fr in db.execute('SELECT * FROM futures_accounts WHERE tenant_id=? ORDER BY created_at DESC', (tenant,)).fetchall():
+                sn = self.server.futures._account_snapshot(db, fr, live_map=live_map)
+                eq_before = float(sn['equity'])
+                shock_delta_pnl = 0.0
+                liq_count = 0
+                pos_impacts = []
+                for p in sn['positions']:
+                    mk = float(p['markPrice'])
+                    shock_mk = max(1e-8, mk * (1.0 + scen['cryptoShock']))
+                    is_long = p['side'] == 'LONG'
+                    liq_px = float(p['liquidationPrice'])
+                    dist_to_liq_pct = abs(mk - liq_px) / max(1e-8, mk) * 100.0
+                    would_liq = (is_long and shock_mk <= liq_px) or ((not is_long) and shock_mk >= liq_px)
+                    mult = 1.0 if is_long else -1.0
+                    cur_upnl = float(p['unrealizedPnl'])
+                    new_upnl = (shock_mk - float(p['entry_price'])) * float(p['quantity']) * mult
+                    if would_liq:
+                        liq_count += 1
+                        # Cap position loss at used margin + maintenance buffer under isolated shock estimate
+                        new_upnl = max(-float(p['margin']) * 1.02, new_upnl)
+                    delta = new_upnl - cur_upnl
+                    shock_delta_pnl += delta
+                    item = {
+                        'accountId': sn['id'],
+                        'accountName': sn['name'],
+                        'symbol': p['symbol'],
+                        'side': p['side'],
+                        'leverage': p['leverage'],
+                        'markPrice': mk,
+                        'shockedPrice': round(shock_mk, 4),
+                        'liquidationPrice': liq_px,
+                        'distanceToLiqPct': round(dist_to_liq_pct, 2),
+                        'wouldLiquidate': bool(would_liq),
+                        'pnlImpact': round(delta, 2),
+                    }
+                    pos_impacts.append(item)
+                    if would_liq or dist_to_liq_pct <= abs(scen['cryptoShock']) * 130.0:
+                        at_risk_positions.append(item)
+                eq_after = max(0.0, eq_before + shock_delta_pnl)
+                total_fut_before += eq_before
+                total_fut_after += eq_after
+                futures_results.append({
+                    'accountId': sn['id'],
+                    'name': sn['name'],
+                    'mode': sn['mode'],
+                    'leverage': sn['leverage'],
+                    'equityBefore': round(eq_before, 2),
+                    'equityAfter': round(eq_after, 2),
+                    'pnlImpact': round(eq_after - eq_before, 2),
+                    'impactPct': round((eq_after / max(1.0, eq_before) - 1.0) * 100.0, 2),
+                    'liquidatedPositions': liq_count,
+                    'positions': pos_impacts,
+                })
+
+        recommendations = []
+        if any(x['wouldLiquidate'] for x in at_risk_positions):
+            recommendations.append('🚨 检测到极端冲击下存在强平爆仓仓位！建议立即点击持仓行「减半」或下调合约杠杆至 5x 以内，并为浮盈单挂上「🛡️保本」护盾。')
+        elif at_risk_positions:
+            recommendations.append('⚠️ 部分高倍合约强平缓冲垫不足 15%，建议开启 OCO 止损保护单或预留至少 20% 可用保证金。')
+        if total_spot_before > 0 and (total_spot_after / total_spot_before - 1.0) <= -0.09:
+            recommendations.append('📉 股票满仓暴露较高：若大盘牛熊温度计转入「震荡/熊市防守」，建议保留 30%+ 现金安全垫或为重仓龙头设置条件止损单。')
+        if not recommendations:
+            recommendations.append('✅ 当前全账户强平缓冲充足、仓位回撤可控，可安心维持全攻全守策略运行。')
+
+        return {
+            'scenario': scen,
+            'availableScenarios': list(STRESS_SCENARIOS.values()),
+            'spotSummary': {
+                'equityBefore': round(total_spot_before, 2),
+                'equityAfter': round(total_spot_after, 2),
+                'pnlImpact': round(total_spot_after - total_spot_before, 2),
+                'accounts': spot_results,
+            },
+            'futuresSummary': {
+                'equityBefore': round(total_fut_before, 2),
+                'equityAfter': round(total_fut_after, 2),
+                'pnlImpact': round(total_fut_after - total_fut_before, 2),
+                'accounts': futures_results,
+                'atRiskPositions': at_risk_positions,
+            },
+            'recommendations': recommendations,
+            'evaluatedAt': iso_now(),
+        }
+
+    # -------------------- 3. TWAP & Slippage-Protected Execution --------------------
+    def _reference_price(self, db, venue, account_id, symbol):
+        if venue == 'futures':
+            live_map = self.server.futures.client.public_market_map(cache_ttl=3.0)
+            tk = live_map.get(symbol.upper())
+            if not tk or tk['markPrice'] <= 0:
+                raise self.error(503, f'未能获取 {symbol} 最新合约标记价')
+            return float(tk['markPrice'])
+        if venue == 'paper':
+            acc = db.execute('SELECT currency FROM paper_accounts WHERE id=?', (account_id,)).fetchone()
+            mkt = {'CNY': 'CN', 'HKD': 'HK', 'USD': 'US'}.get(acc['currency'] if acc else '')
+            code = symbol.split(':', 1)[-1]
+            q = self.server.live.fresh_quote(db, mkt, code) if mkt else None
+            if not q or not q.get('price'):
+                raise self.error(503, f'未能获取 {mkt}:{code} 有效实时报价，无法启动 TWAP 拆单')
+            return float(q['price'])
+        if venue == 'qmt':
+            code = symbol.split(':', 1)[-1].split('.')[0]
+            if len(code) == 6 and code.isdigit():
+                code = ('sh' if code.startswith(('6', '5')) else ('sz' if code.startswith(('0', '3', '1')) else 'bj')) + code
+            q = self.server.live.fresh_quote(db, 'CN', code.lower())
+            return float(q['price']) if (q and q.get('price')) else 0.0
+        return 0.0
+
+    def step_due_plans(self, force=False):
+        now_ts = time.time()
+        with self.store.db() as db:
+            if force:
+                plans = db.execute("SELECT * FROM twap_plans WHERE status IN ('active','paused_slippage') ORDER BY created_at ASC").fetchall()
+            else:
+                plans = db.execute("SELECT * FROM twap_plans WHERE status IN ('active','paused_slippage') AND next_run_at<=? ORDER BY created_at ASC", (now_ts,)).fetchall()
+        executed = 0
+        for p in plans:
+            try:
+                if self._execute_single_slice(dict(p)):
+                    executed += 1
+            except Exception:
+                pass
+        return executed
+
+    def _execute_single_slice(self, plan):
+        pid = plan['id']
+        tenant = plan['tenant_id']
+        venue = plan['venue']
+        rem_slices = max(1, int(plan['slices_total']) - int(plan['slices_done']))
+        rem_qty = float(plan['total_quantity']) - float(plan['filled_quantity'])
+        if rem_qty <= 1e-9 or int(plan['slices_done']) >= int(plan['slices_total']):
+            with self.store.db() as db:
+                db.execute("UPDATE twap_plans SET status='completed',updated_at=? WHERE id=?", (iso_now(), pid))
+            return False
+
+        with self.store.db() as db:
+            cur_px = 0.0
+            try:
+                cur_px = self._reference_price(db, venue, plan['account_id'], plan['symbol'])
+            except Exception:
+                cur_px = float(plan['reference_price'] or 0.0)
+
+        ref_px = float(plan['reference_price'] or 0.0)
+        is_buy = plan['action'] in ('buy', 'BUY', 'OPEN_LONG', 'ADD_LONG')
+        if ref_px > 0 and cur_px > 0:
+            adverse_bps = ((cur_px / ref_px - 1.0) if is_buy else (1.0 - cur_px / ref_px)) * 10000.0
+            if adverse_bps > float(plan['max_slippage_bps']):
+                note = f'盘口滑点保护暂停：现价 {cur_px} 偏离基准价 {ref_px} 达 +{adverse_bps:.1f} bps（上限 {plan["max_slippage_bps"]:.0f} bps）'
+                with self.store.db() as db:
+                    db.execute(
+                        "UPDATE twap_plans SET status='paused_slippage',next_run_at=?,last_note=?,updated_at=? WHERE id=?",
+                        (time.time() + float(plan['interval_seconds']), note, iso_now(), pid),
+                    )
+                return False
+
+        slice_num = int(plan['slices_done']) + 1
+        total_slices = int(plan['slices_total'])
+
+        if venue == 'futures':
+            sym = plan['symbol'].upper()
+            spec = FUTURES_UNIVERSE[sym]
+            # For futures OPEN/ADD, total_quantity stores total margin USDT; for CLOSE, stores quantity
+            with self.store.db() as db:
+                db.execute('BEGIN IMMEDIATE')
+                f_row = db.execute('SELECT * FROM futures_accounts WHERE id=? AND tenant_id=?', (plan['account_id'], tenant)).fetchone()
+                if not f_row:
+                    db.execute("UPDATE twap_plans SET status='cancelled',last_note='账户不存在',updated_at=? WHERE id=?", (iso_now(), pid))
+                    return False
+                confirm_tok = 'CONFIRM' if f_row['mode'] == 'mainnet' else None
+                slice_val = rem_qty if rem_slices == 1 else round(rem_qty / rem_slices, 4)
+                if plan['action'] == 'CLOSE':
+                    pos = db.execute('SELECT quantity,margin FROM futures_positions WHERE account_id=? AND symbol=?', (f_row['id'], sym)).fetchone()
+                    if not pos or pos['quantity'] <= 0:
+                        db.execute("UPDATE twap_plans SET status='completed',last_note='持仓已全部平完',updated_at=? WHERE id=?", (iso_now(), pid))
+                        return False
+                    if rem_slices == 1:
+                        res = self.server.futures.execute_order(db, tenant, f_row, sym, 'CLOSE', reason=f'⏱️ TWAP 算法拆单平仓 ({slice_num}/{total_slices})', confirm=confirm_tok)
+                    else:
+                        res = self.server.futures.execute_order(db, tenant, f_row, sym, 'REDUCE_HALF', reason=f'⏱️ TWAP 算法拆单减仓 ({slice_num}/{total_slices})', confirm=confirm_tok)
+                else:
+                    res = self.server.futures.execute_order(
+                        db, tenant, f_row, sym, plan['action'],
+                        margin_usdt=max(5.0, slice_val),
+                        leverage=plan['leverage'] or f_row['leverage'],
+                        reason=f'⏱️ TWAP 算法拆单建仓 ({slice_num}/{total_slices} · 滑点保护 ≤{plan["max_slippage_bps"]:.0f}bps)',
+                        confirm=confirm_tok,
+                    )
+                new_filled = round(float(plan['filled_quantity']) + slice_val, 6)
+                done = slice_num >= total_slices or new_filled >= float(plan['total_quantity']) - 1e-6
+                db.execute(
+                    'UPDATE twap_plans SET filled_quantity=?,slices_done=?,status=?,next_run_at=?,last_note=?,updated_at=? WHERE id=?',
+                    (new_filled, slice_num, 'completed' if done else 'active', time.time() + float(plan['interval_seconds']), f'第 {slice_num}/{total_slices} 笔成交 @ {res.get("price")}', iso_now(), pid),
+                )
+                self.server.futures._notify(tenant, f_row['id'])
+            return True
+
+        if venue == 'paper':
+            with self.store.db() as db:
+                db.execute('BEGIN IMMEDIATE')
+                acc = db.execute('SELECT * FROM paper_accounts WHERE id=? AND tenant_id=?', (plan['account_id'], tenant)).fetchone()
+                if not acc:
+                    db.execute("UPDATE twap_plans SET status='cancelled',updated_at=? WHERE id=?", (iso_now(), pid))
+                    return False
+                mkt = {'CNY': 'CN', 'HKD': 'HK', 'USD': 'US'}[acc['currency']]
+                code = plan['symbol'].split(':', 1)[-1]
+                full_sym = f'{mkt}:{code}'
+                st = db.execute('SELECT * FROM market_stocks WHERE market=? AND symbol=?', (mkt, code)).fetchone()
+                rule = trading.instrument_profile(db, mkt, code, st['name'] if st else '')
+                step = int(rule['quantityStep'])
+                min_q = int(rule['buyMinimum'])
+                if rem_slices == 1:
+                    slice_q = int(rem_qty)
+                else:
+                    raw_q = int(rem_qty // rem_slices // step) * step
+                    slice_q = max(min_q, raw_q) if rem_qty >= min_q else int(rem_qty)
+                ctrl = db.execute('SELECT config FROM paper_autopilot WHERE account_id=?', (acc['id'],)).fetchone()
+                from auto_trader import DEFAULTS as AUTO_DEFAULTS
+                cfg = {**AUTO_DEFAULTS, **(json.loads(ctrl['config']) if ctrl else {})}
+                ok = self.server.autopilot.fill(
+                    db, acc, full_sym, plan['action'], slice_q,
+                    f'⏱️ TWAP 算法拆单 ({slice_num}/{total_slices} · 限滑点 ≤{plan["max_slippage_bps"]:.0f}bps)',
+                    cfg, time.time(),
+                )
+                if not ok:
+                    db.execute(
+                        'UPDATE twap_plans SET next_run_at=?,last_note=?,updated_at=? WHERE id=?',
+                        (time.time() + float(plan['interval_seconds']), '等待连续交易时段或有效源报价', iso_now(), pid),
+                    )
+                    return False
+                new_filled = float(plan['filled_quantity']) + slice_q
+                done = slice_num >= total_slices or new_filled >= float(plan['total_quantity'])
+                db.execute(
+                    'UPDATE twap_plans SET filled_quantity=?,slices_done=?,status=?,next_run_at=?,last_note=?,updated_at=? WHERE id=?',
+                    (new_filled, slice_num, 'completed' if done else 'active', time.time() + float(plan['interval_seconds']), f'第 {slice_num}/{total_slices} 笔已成交 {slice_q} 股', iso_now(), pid),
+                )
+                self.server.paper_events.publish(tenant, acc['id'])
+            return True
+
+        if venue == 'qmt':
+            with self.store.db() as db:
+                _, cfg = self.server.qmt._credential(db, tenant, plan['account_id'])
+            step = 100
+            slice_q = int(rem_qty) if rem_slices == 1 else max(100, int(rem_qty // rem_slices // step) * step)
+            if plan['symbol'].upper().startswith(('SH688', '688')) and plan['action'].upper() == 'BUY' and slice_q < 200:
+                slice_q = min(int(rem_qty), 200)
+            limit_px = round(cur_px * (1.0 + float(plan['max_slippage_bps']) / 10000.0 if is_buy else 1.0 - float(plan['max_slippage_bps']) / 10000.0), 2) if cur_px > 0 else 0.0
+            res = self.server.qmt._bridge_call(cfg, 'POST', '/order', {
+                'symbol': plan['symbol'],
+                'side': plan['action'].upper(),
+                'quantity': slice_q,
+                'priceMode': 'limit' if limit_px > 0 else 'latest',
+                'price': limit_px,
+                'remark': f'TWAP_{slice_num}_{total_slices}',
+            })
+            with self.store.db() as db:
+                new_filled = float(plan['filled_quantity']) + slice_q
+                done = slice_num >= total_slices or new_filled >= float(plan['total_quantity'])
+                db.execute(
+                    'UPDATE twap_plans SET filled_quantity=?,slices_done=?,status=?,next_run_at=?,last_note=?,updated_at=? WHERE id=?',
+                    (new_filled, slice_num, 'completed' if done else 'active', time.time() + float(plan['interval_seconds']), f'QMT 子单 {res.get("orderId")} 已报 ({slice_q}股)', iso_now(), pid),
+                )
+            return True
+        return False
+
+    # -------------------- HTTP API Router --------------------
+    def api(self, handler, db, user, path, body):
+        tenant = user['tenant_id']
+        method = handler.command
+
+        if path == '/api/alerts/webhooks':
+            if method == 'GET':
+                rows = db.execute('SELECT * FROM alert_webhooks WHERE tenant_id=? ORDER BY created_at DESC', (tenant,)).fetchall()
+                logs = db.execute('SELECT id,webhook_id,category,title,message,status,created_at FROM alert_deliveries WHERE tenant_id=? ORDER BY id DESC LIMIT 30', (tenant,)).fetchall()
+                return handler.response(200, {
+                    'webhooks': [
+                        {
+                            'id': r['id'],
+                            'name': r['name'],
+                            'channel': r['channel'],
+                            'urlMasked': mask_webhook_url(r['url_encrypted']),
+                            'events': json.loads(r['events_json'] or '[]'),
+                            'enabled': bool(r['enabled']),
+                            'createdAt': r['created_at'],
+                        }
+                        for r in rows
+                    ],
+                    'deliveries': [dict(l) for l in logs],
+                })
+            if method == 'POST':
+                name = str(body.get('name') or '手机战情群机器人').strip()
+                channel = str(body.get('channel') or 'feishu').strip().lower()
+                raw_url = str(body.get('url') or '').strip()
+                events = body.get('events') if isinstance(body.get('events'), list) else ['fill', 'risk', 'squeeze', 'reconcile']
+                if not 1 <= len(name) <= 60 or channel not in ALERT_CHANNELS:
+                    raise self.error(400, '告警渠道必须为 feishu、dingtalk、wecom、telegram 或 webhook')
+                try:
+                    clean_url = validate_webhook_url(raw_url)
+                except ValueError as exc:
+                    raise self.error(400, str(exc))
+                clean_events = [str(e) for e in events if str(e) in ALERT_CATEGORIES or str(e) == 'all'] or ['fill', 'risk', 'squeeze']
+                wid = 'whk_' + uuid.uuid4().hex
+                stamp = iso_now()
+                db.execute(
+                    'INSERT INTO alert_webhooks VALUES(?,?,?,?,?,?,?,?,?)',
+                    (wid, tenant, name, channel, clean_url, json.dumps(clean_events), 1, stamp, stamp),
+                )
+                return handler.response(201, {
+                    'id': wid,
+                    'name': name,
+                    'channel': channel,
+                    'urlMasked': mask_webhook_url(clean_url),
+                    'events': clean_events,
+                    'enabled': True,
+                })
+
+        m_wh_del = re.fullmatch(r'/api/alerts/webhooks/([^/]+)/delete', path)
+        if m_wh_del and method == 'POST':
+            db.execute('DELETE FROM alert_webhooks WHERE id=? AND tenant_id=?', (m_wh_del[1], tenant))
+            return handler.response(200, {'ok': True})
+
+        if path == '/api/alerts/test' and method == 'POST':
+            wid = body.get('webhookId')
+            res = self.dispatch_alert(
+                tenant, 'system', '7×24h 战情哨兵连通性验证',
+                'QuantLab 全攻全守实盘/合约监控已就绪：重仓点火、逼空狙击、半仓止盈与回撤熔断将实时推送至此终端。',
+                webhook_id=wid, force=True,
+            )
+            return handler.response(200, {'results': res})
+
+        if path == '/api/risk/stress-test':
+            if method == 'GET':
+                return handler.response(200, self.run_stress_test(db, tenant, 'flash_crash_10'))
+            if method == 'POST':
+                scen = str(body.get('scenario') or 'flash_crash_10')
+                shock = body.get('customShockPct')
+                return handler.response(200, self.run_stress_test(db, tenant, scen, custom_shock_pct=shock))
+
+        if path == '/api/execution/twap':
+            if method == 'GET':
+                rows = [dict(r) for r in db.execute('SELECT * FROM twap_plans WHERE tenant_id=? ORDER BY created_at DESC LIMIT 40', (tenant,)).fetchall()]
+                for r in rows:
+                    r.pop('tenant_id', None)
+                return handler.response(200, {'plans': rows})
+            if method == 'POST':
+                venue = str(body.get('venue') or 'futures').strip().lower()
+                if venue not in ('paper', 'futures', 'qmt'):
+                    raise self.error(400, 'TWAP 交易通道必须为 paper、futures 或 qmt')
+                acc_id = str(body.get('accountId') or '').strip()
+                symbol = str(body.get('symbol') or '').strip()
+                action = str(body.get('action') or '').strip()
+                slices = max(2, min(20, int(body.get('slices') or 4)))
+                interval_s = max(1, min(300, int(body.get('intervalSeconds') or 10)))
+                max_slip = max(5.0, min(500.0, float(body.get('maxSlippageBps') or 25.0)))
+                tot_qty = float(body.get('totalQuantity') or 0.0)
+                if tot_qty <= 0 or not symbol:
+                    raise self.error(400, '请提供有效的标的与总拆单数量/总保证金')
+
+                lev = None
+                if venue == 'futures':
+                    symbol = symbol.upper()
+                    if symbol not in FUTURES_UNIVERSE:
+                        raise self.error(400, f'不支持的合约标的：{symbol}')
+                    action = action.upper()
+                    if action not in ('OPEN_LONG', 'OPEN_SHORT', 'CLOSE'):
+                        raise self.error(400, '合约 TWAP 动作需为 OPEN_LONG、OPEN_SHORT 或 CLOSE')
+                    f_row = db.execute('SELECT * FROM futures_accounts WHERE id=? AND tenant_id=?', (acc_id, tenant)).fetchone()
+                    if not f_row:
+                        raise self.error(404, '合约账户不存在')
+                    if f_row['mode'] == 'mainnet' and body.get('confirm') != 'CONFIRM':
+                        raise self.error(409, '实盘主网启动 TWAP 算法拆单需输入 CONFIRM 确认')
+                    lev = int(body.get('leverage') or f_row['leverage'] or 5)
+                    if action != 'CLOSE' and tot_qty / slices < 5.0:
+                        raise self.error(400, '合约每笔 TWAP 子单保证金不得低于 5 USDT')
+                elif venue == 'paper':
+                    acc = db.execute('SELECT * FROM paper_accounts WHERE id=? AND tenant_id=?', (acc_id, tenant)).fetchone()
+                    if not acc:
+                        raise self.error(404, '股票模拟账户不存在')
+                    action = action.lower()
+                    if action not in ('buy', 'sell'):
+                        raise self.error(400, '股票 TWAP 动作需为 buy 或 sell')
+                    mkt = {'CNY': 'CN', 'HKD': 'HK', 'USD': 'US'}[acc['currency']]
+                    code = symbol.split(':', 1)[-1]
+                    st = db.execute('SELECT * FROM market_stocks WHERE market=? AND symbol=?', (mkt, code)).fetchone()
+                    if not st:
+                        raise self.error(404, f'{code} 不在 {mkt} 市场目录中')
+                    full_sym = f'{mkt}:{code}'
+                    if not db.execute('SELECT 1 FROM datasets WHERE tenant_id=? AND symbol=?', (tenant, full_sym)).fetchone() and getattr(self.server, 'live', None):
+                        try:
+                            hist = self.server.live.trading_history(dict(st))
+                            self.server.live.save_dataset(db, tenant, dict(st), hist)
+                        except Exception:
+                            pass
+                elif venue == 'qmt':
+                    cred_row, _ = self.server.qmt._credential(db, tenant, acc_id)
+                    if cred_row['mode'] == 'live' and body.get('confirm') != 'CONFIRM':
+                        raise self.error(409, 'A 股实盘启动 TWAP 拆单前必须输入 CONFIRM')
+                    action = action.upper()
+                    if action not in ('BUY', 'SELL'):
+                        raise self.error(400, 'QMT TWAP 动作需为 BUY 或 SELL')
+                    validate_cn_lot(symbol, action, int(tot_qty))
+
+                ref_px = self._reference_price(db, venue, acc_id, symbol)
+                tid = 'twap_' + uuid.uuid4().hex
+                stamp = iso_now()
+                db.execute(
+                    'INSERT INTO twap_plans VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                    (tid, tenant, venue, acc_id, symbol, action, tot_qty, 0.0, slices, 0, interval_s, max_slip, ref_px, lev, 'active', 0.0, 'TWAP 计划已创建，准备执行首笔子单', stamp, stamp),
+                )
+                self.twap_wakeup.set()
+                row = dict(db.execute('SELECT * FROM twap_plans WHERE id=?', (tid,)).fetchone())
+                row.pop('tenant_id', None)
+                return handler.response(201, row)
+
+        m_tw_cancel = re.fullmatch(r'/api/execution/twap/([^/]+)/cancel', path)
+        if m_tw_cancel and method == 'POST':
+            db.execute("UPDATE twap_plans SET status='cancelled',last_note='用户手动终止剩余拆单',updated_at=? WHERE id=? AND tenant_id=? AND status IN ('active','paused_slippage')", (iso_now(), m_tw_cancel[1], tenant))
+            return handler.response(200, {'ok': True})
+
+        raise self.error(404, '风控与智能执行接口不存在')
+
+    def start(self, stop_event):
+        def loop():
+            while not stop_event.is_set():
+                self.twap_wakeup.wait(2.0)
+                self.twap_wakeup.clear()
+                if stop_event.is_set():
+                    break
+                try:
+                    self.step_due_plans()
+                except Exception:
+                    pass
+        threading.Thread(target=loop, daemon=True, name='twap-executor').start()

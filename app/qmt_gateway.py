@@ -126,9 +126,106 @@ class QMTGateway:
                             {'symbol': symbol},
                         )
                 except Exception:
-                    pass
+                    if getattr(self.server, 'risk_ops', None):
+                        self.server.risk_ops.notify_async(tenant, 'reconcile', f'MiniQMT 自动跟单异常 ({symbol})', str(exc))
 
         threading.Thread(target=_send, daemon=True, name='qmt-mirror').start()
+
+    def reconcile_account(self, db, tenant, account_id, credential_id, auto_heal=False, confirm=None):
+        """Compare CNY Paper Account positions (scaled by mirror ratio) against live/sim MiniQMT broker holdings."""
+        acc = db.execute('SELECT * FROM paper_accounts WHERE id=? AND tenant_id=?', (account_id, tenant)).fetchone()
+        if not acc or acc['currency'] != 'CNY':
+            raise self.error(400, '仅支持对账当前工作区下的 A 股（CNY）账户')
+        cred_row, cfg = self._credential(db, tenant, credential_id)
+        if auto_heal and cred_row['mode'] == 'live' and confirm != 'CONFIRM':
+            raise self.error(409, '实盘模式下执行一键对账补单必须输入 CONFIRM 确认')
+
+        bind = db.execute('SELECT * FROM qmt_mirror_bindings WHERE account_id=? AND tenant_id=?', (account_id, tenant)).fetchone()
+        scale = float(bind['scale_ratio']) if bind else 1.0
+        price_mode = bind['price_mode'] if bind else 'latest'
+
+        broker_status = self._bridge_call(cfg, 'GET', '/status', timeout=6.0)
+        broker_pos_map = {}
+        for bp in (broker_status.get('positions') or []):
+            raw_c = str(bp.get('stockCode') or '').upper()
+            num = raw_c.split('.')[0]
+            if raw_c.endswith('.SH') or num.startswith(('6', '5')):
+                norm = 'sh' + num[-6:]
+            elif raw_c.endswith('.SZ') or num.startswith(('0', '3', '1')):
+                norm = 'sz' + num[-6:]
+            else:
+                norm = 'bj' + num[-6:]
+            broker_pos_map[norm] = {
+                'stockCode': raw_c,
+                'volume': int(bp.get('volume') or 0),
+                'canUseVolume': int(bp.get('canUseVolume') if bp.get('canUseVolume') is not None else (bp.get('volume') or 0)),
+                'openPrice': float(bp.get('openPrice') or 0.0),
+            }
+
+        paper_pos_map = {}
+        for pr in db.execute('SELECT symbol,quantity,cost FROM paper_positions WHERE account_id=? AND quantity>0', (account_id,)).fetchall():
+            code = pr['symbol'].split(':', 1)[-1].lower()
+            scaled = int(round((int(pr['quantity']) * scale) / 100.0) * 100)
+            if code.startswith('sh688') and 0 < scaled < 200:
+                scaled = 200 if int(pr['quantity']) * scale >= 150 else 0
+            paper_pos_map[code] = {'paperQty': int(pr['quantity']), 'targetQty': scaled, 'avgCost': round(float(pr['cost']) / max(1, int(pr['quantity'])), 4)}
+
+        all_codes = sorted(set(paper_pos_map.keys()) | set(broker_pos_map.keys()))
+        diffs = []
+        healed_orders = []
+        for code in all_codes:
+            p_info = paper_pos_map.get(code) or {'paperQty': 0, 'targetQty': 0, 'avgCost': 0.0}
+            b_info = broker_pos_map.get(code) or {'stockCode': code.upper(), 'volume': 0, 'canUseVolume': 0, 'openPrice': 0.0}
+            delta = p_info['targetQty'] - b_info['volume']
+            if delta == 0:
+                st = 'SYNCED'
+            elif delta > 0:
+                st = 'DRIFT_SHORT'
+            else:
+                st = 'DRIFT_EXCESS'
+            item = {
+                'symbol': code,
+                'paperQty': p_info['paperQty'],
+                'targetBrokerQty': p_info['targetQty'],
+                'actualBrokerQty': b_info['volume'],
+                'canUseVolume': b_info['canUseVolume'],
+                'deltaQty': delta,
+                'status': st,
+            }
+            if auto_heal and delta != 0:
+                q_live = self.server.live.fresh_quote(db, 'CN', code) if getattr(self.server, 'live', None) else None
+                ref_px = float(q_live['price']) if (q_live and q_live.get('price')) else (b_info['openPrice'] or p_info['avgCost'] or 10.0)
+                if delta > 0:
+                    heal_q = (delta // 100) * 100
+                    if code.startswith('sh688') and heal_q < 200:
+                        heal_q = 200 if delta >= 150 else 0
+                    if heal_q >= 100:
+                        res = self._bridge_call(cfg, 'POST', '/order', {'symbol': code, 'side': 'BUY', 'quantity': heal_q, 'priceMode': price_mode, 'price': ref_px, 'remark': 'QLReconcile'})
+                        healed_orders.append({'symbol': code, 'side': 'BUY', 'quantity': heal_q, 'orderId': res.get('orderId')})
+                        item['healedQty'] = heal_q
+                else:
+                    sell_need = abs(delta)
+                    sell_avail = min(sell_need, b_info['canUseVolume'])
+                    heal_q = (sell_avail // 100) * 100 if sell_avail != b_info['volume'] else sell_avail
+                    if heal_q > 0:
+                        res = self._bridge_call(cfg, 'POST', '/order', {'symbol': code, 'side': 'SELL', 'quantity': heal_q, 'priceMode': price_mode, 'price': ref_px, 'remark': 'QLReconcile'})
+                        healed_orders.append({'symbol': code, 'side': 'SELL', 'quantity': heal_q, 'orderId': res.get('orderId')})
+                        item['healedQty'] = -heal_q
+                    else:
+                        item['healSkippedReason'] = '实盘 T+1 冻结暂不可卖'
+            diffs.append(item)
+
+        drift_count = sum(1 for d in diffs if d['status'] != 'SYNCED')
+        return {
+            'accountId': account_id,
+            'credentialId': credential_id,
+            'scaleRatio': scale,
+            'inSync': drift_count == 0,
+            'driftCount': drift_count,
+            'items': diffs,
+            'healedOrders': healed_orders,
+            'checkedAt': iso_now(),
+        }
 
     def api(self, handler, db, user, path, body):
         tenant = user['tenant_id']
@@ -240,5 +337,22 @@ class QMTGateway:
                     (acc_id, tenant, cid, int(enabled), scale, price_mode, stamp),
                 )
                 return handler.response(200, {'accountId': acc_id, 'credentialId': cid, 'enabled': enabled, 'scaleRatio': scale, 'priceMode': price_mode})
+
+        if path == '/api/qmt/reconcile':
+            if method == 'GET':
+                from urllib.parse import parse_qs, urlparse
+                q = parse_qs(urlparse(handler.path).query)
+                acc_id = (q.get('accountId', [''])[0] or '').strip()
+                cid = (q.get('credentialId', [''])[0] or '').strip()
+                if not acc_id or not cid:
+                    raise self.error(400, '请同时提供 accountId 与 credentialId')
+                return handler.response(200, self.reconcile_account(db, tenant, acc_id, cid, auto_heal=False))
+            if method == 'POST':
+                acc_id = str(body.get('accountId') or '').strip()
+                cid = str(body.get('credentialId') or '').strip()
+                auto_heal = bool(body.get('autoHeal', True))
+                if not acc_id or not cid:
+                    raise self.error(400, '请同时提供 accountId 与 credentialId')
+                return handler.response(200, self.reconcile_account(db, tenant, acc_id, cid, auto_heal=auto_heal, confirm=body.get('confirm')))
 
         raise self.error(404, 'QMT 网关接口不存在')

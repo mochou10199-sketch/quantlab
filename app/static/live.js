@@ -3,13 +3,17 @@ const liveEngineState = {
   tab: 'futures',
   interval: '15m',
   radar: [],
+  btcMacro: null,
+  squeezeAlerts: [],
   fAccounts: [],
   fCreds: [],
   selectedAccountId: null,
   qCreds: [],
   qBindings: [],
   qStatus: null,
+  qReconcile: null,
   selectedQCredId: null,
+  twapPlans: [],
   fStream: null,
   fStreamAccId: null,
 };
@@ -17,9 +21,9 @@ const liveEngineState = {
 window.addEventListener('workspace-reset', () => {
   liveEngineState.fStream?.close();
   Object.assign(liveEngineState, {
-    tab: 'futures', interval: '15m', radar: [], fAccounts: [], fCreds: [],
-    selectedAccountId: null, qCreds: [], qBindings: [], qStatus: null, selectedQCredId: null,
-    fStream: null, fStreamAccId: null,
+    tab: 'futures', interval: '15m', radar: [], btcMacro: null, squeezeAlerts: [], fAccounts: [], fCreds: [],
+    selectedAccountId: null, qCreds: [], qBindings: [], qStatus: null, qReconcile: null, selectedQCredId: null,
+    twapPlans: [], fStream: null, fStreamAccId: null,
   });
 });
 
@@ -29,11 +33,12 @@ async function liveEnginePage() {
     heading(
       'ALL-OFFENSE · ALL-DEFENSE PRO EXECUTION SUITE',
       '⚡ 合约与实盘狂暴引擎',
-      '全攻全守顶配体系：大户多空比 & 主动吃单流 & Kronos 大模型共振点火 · 阶梯半仓止盈 + 浮盈滚仓 · 反马丁顺风加码/连亏缩仓 · 智能条件挂单狙击 · 一键核按钮避险。'
+      '全攻全守顶配体系：BTC 龙头联动闸门 · 负费率轧空/多杀多瀑布狙击 · 8h 资金费引擎 · TWAP 算法拆单减滑点 · MiniQMT/币安双向持仓对账自愈。'
     ) +
     `<div class="tabs" style="margin-bottom:16px">
-      <button type="button" data-live-tab="futures" class="${liveEngineState.tab === 'futures' ? 'selected' : ''}">🔥 币安 U 本位永续合约（7×24h 庄家订单流 · 多空滚仓）</button>
-      <button type="button" data-live-tab="qmt" class="${liveEngineState.tab === 'qmt' ? 'selected' : ''}">🇨🇳 A 股迅投 MiniQMT 实盘与自动跟单网关</button>
+      <button type="button" data-live-tab="futures" class="${liveEngineState.tab === 'futures' ? 'selected' : ''}">🔥 币安 U 本位永续合约（轧空雷达 · 7×24h 多空滚仓）</button>
+      <button type="button" data-live-tab="qmt" class="${liveEngineState.tab === 'qmt' ? 'selected' : ''}">🇨🇳 A 股迅投 MiniQMT 实盘与双向对账</button>
+      <button type="button" data-live-tab="twap" class="${liveEngineState.tab === 'twap' ? 'selected' : ''}">⏱️ TWAP 智能算法拆单（防滑点冲击）</button>
     </div>
     <div id="live-engine-body"><div class="loading">正在连接实时引擎…</div></div>`;
 
@@ -42,12 +47,14 @@ async function liveEnginePage() {
       liveEngineState.tab = btn.dataset.liveTab;
       document.querySelectorAll('[data-live-tab]').forEach(b => b.classList.toggle('selected', b.dataset.liveTab === liveEngineState.tab));
       if (liveEngineState.tab === 'futures') renderFuturesTab(token);
-      else renderQmtTab(token);
+      else if (liveEngineState.tab === 'qmt') renderQmtTab(token);
+      else renderTwapTab(token);
     };
   });
 
   if (liveEngineState.tab === 'futures') await renderFuturesTab(token);
-  else await renderQmtTab(token);
+  else if (liveEngineState.tab === 'qmt') await renderQmtTab(token);
+  else await renderTwapTab(token);
 }
 
 async function renderFuturesTab(token) {
@@ -61,6 +68,8 @@ async function renderFuturesTab(token) {
     ]);
     if (token !== state.pageToken || liveEngineState.tab !== 'futures' || !$('#live-engine-body')) return;
     liveEngineState.radar = radarRes.pairs || [];
+    liveEngineState.btcMacro = radarRes.btcMacro || null;
+    liveEngineState.squeezeAlerts = radarRes.squeezeAlerts || [];
     liveEngineState.fAccounts = accRes.accounts || [];
     liveEngineState.fCreds = credRes.credentials || [];
     if (!liveEngineState.selectedAccountId || !liveEngineState.fAccounts.some(a => a.id === liveEngineState.selectedAccountId)) {
@@ -88,6 +97,7 @@ async function renderFuturesTab(token) {
           <h2>1. 合约交易账户</h2>
           <div class="toolbar" style="margin:0">
             ${acc ? modeBadge(acc.mode) : ''}
+            ${acc ? `<button type="button" id="f-reconcile-btn" title="与币安柜台实时比对并校准持仓和保证金余额">🔄 双向对账校准</button>` : ''}
             ${acc ? `<button type="button" class="btn-nuclear" id="f-panic-flatten" title="停止7x24h滚仓、撤销全部条件挂单并市价全平所有仓位">🚨 一键核按钮全平</button>` : ''}
           </div>
         </div>
@@ -163,7 +173,7 @@ async function renderFuturesTab(token) {
     ${acc ? `
       <div class="stats" style="margin-top:14px">
         ${stat('账户动态总权益', money(acc.equity) + ' USDT', (acc.totalReturnPct >= 0 ? '+' : '') + acc.totalReturnPct.toFixed(2) + '% 累计收益率', acc.totalReturnPct >= 0 ? 'green' : 'red')}
-        ${stat('钱包余额 / 可用保证金', money(acc.wallet_balance) + ' / ' + money(acc.availableBalance), '已用保证金 ' + money(acc.usedMargin) + ' USDT')}
+        ${stat('钱包余额 / 可用保证金', money(acc.wallet_balance) + ' / ' + money(acc.availableBalance), '已用保证金 ' + money(acc.usedMargin) + ' U · 累计资金费 ' + ((acc.totalFundingAccrued || 0) >= 0 ? '+' : '') + Number(acc.totalFundingAccrued || 0).toFixed(3) + ' U')}
         ${stat('未实现浮动盈亏', (acc.unrealizedPnl >= 0 ? '+' : '') + money(acc.unrealizedPnl) + ' USDT', acc.positions.length + ' 个活跃合约仓位 · ' + acc.leverage + 'x 杠杆', acc.unrealizedPnl >= 0 ? 'green' : 'red')}
         ${stat('反马丁火力 & 盈亏比', escape(sz.label), '盈亏比 ' + (ana.profitFactor == null ? '—' : ana.profitFactor) + ' · 多头胜率 ' + (ana.longWinRate == null ? '—' : (ana.longWinRate * 100).toFixed(0) + '%') + ' / 空头胜率 ' + (ana.shortWinRate == null ? '—' : (ana.shortWinRate * 100).toFixed(0) + '%'))}
       </div>
@@ -231,7 +241,7 @@ async function renderFuturesTab(token) {
                     <td>${p.quantity}<div class="mini-label">${money(p.margin)}U</div></td>
                     <td>${p.entry_price}<div class="mini-label">现 ${p.markPrice}</div></td>
                     <td class="red">${p.liquidationPrice}</td>
-                    <td><div class="mini-label">滚仓 ${p.pyramid_count}次<br>${p.scale_out_stage ? '已锁半仓✓' : '满编持仓'}</div></td>
+                    <td><div class="mini-label">滚仓 ${p.pyramid_count}次 · ${p.scale_out_stage ? '已锁半仓✓' : '满编'}<br>资金费 ${(p.fundingAccrued >= 0 ? '+' : '') + Number(p.fundingAccrued || 0).toFixed(3)}U ${p.adverseFundingWarning ? '<b class="red">⚠️逆向高费率</b>' : ''}</div></td>
                     <td class="${p.unrealizedPnl >= 0 ? 'green' : 'red'}"><strong>${p.unrealizedPnl >= 0 ? '+' : ''}${money(p.unrealizedPnl)} U</strong><div class="mini-label">${p.roePct >= 0 ? '+' : ''}${p.roePct}% ROE</div></td>
                     <td>
                       <button type="button" data-f-be="${escape(p.symbol)}" title="将止损一键锁死在开仓成本线之上">🛡️保本</button>
@@ -288,6 +298,7 @@ async function renderFuturesTab(token) {
           <button type="button" id="f-radar-refresh">↻ 立即刷新盘口与大户流向</button>
         </div>
       </div>
+      ${liveEngineState.btcMacro ? `<div class="notice ${liveEngineState.btcMacro.regime === 'BTC_DUMP_ALERT' ? 'warn' : ''}" style="margin-bottom:10px"><strong>🧭 BTC 龙头风向标总闸门：</strong>${escape(liveEngineState.btcMacro.summary)}${liveEngineState.squeezeAlerts.length ? ` · <strong>爆仓瀑布雷达：</strong>${liveEngineState.squeezeAlerts.map(sq => `<span class="badge ${sq.squeezeType === 'SHORT_SQUEEZE' ? 'confirmed' : 'failed'}">${escape(sq.symbol)} ${sq.squeezeType === 'SHORT_SQUEEZE' ? '🔥轧空' : '🩸多杀多'}</span>`).join(' ')}` : ''}</div>` : ''}
       <div class="table-scroll">
         <table>
           <thead><tr><th>合约品种</th><th>标记价格</th><th>24h 涨跌</th><th>资金费率</th><th>庄家订单流（大户比 / 吃单比 / OI异动）</th><th>多空信号 & 强度</th><th>ATR / 止损距</th><th>共振依据</th><th>闪电委托</th></tr></thead>
@@ -308,6 +319,7 @@ async function renderFuturesTab(token) {
                 </td>
                 <td>
                   <span class="badge ${dirCls}">${dirTxt} · ${s.score ?? 50}</span>
+                  ${s.squeezeType ? `<div class="mini-label"><b class="${s.squeezeType === 'SHORT_SQUEEZE' ? 'green' : 'red'}">${s.squeezeType === 'SHORT_SQUEEZE' ? '🔥 负费率轧空狙击' : '🩸 多杀多清算狙击'}</b></div>` : ''}
                   ${s.htfTrend ? `<div class="mini-label">4h大势：${s.htfTrend === 'BULL' ? '<b class="green">多头 ↑</b>' : '<b class="red">空头 ↓</b>'}</div>` : ''}
                 </td>
                 <td>${((s.atrPct || 0) * 100).toFixed(2)}% / -${((s.stopDistPct || 0) * 100).toFixed(2)}%</td>
@@ -460,6 +472,22 @@ async function renderFuturesTab(token) {
 
   if (acc) {
     const confirmVal = () => $('#f-manual-confirm')?.value?.trim() || $('#fa-confirm')?.value?.trim() || undefined;
+    if ($('#f-reconcile-btn')) {
+      $('#f-reconcile-btn').onclick = async () => {
+        try {
+          const chk = await api(`/api/futures/accounts/${acc.id}/reconcile`);
+          if (chk.inSync) {
+            toast(`✓ 对账一致：本地与柜台仓位/余额零偏差（${chk.walletBalance} USDT）`);
+          } else if (confirm(`检测到 ${chk.driftCount} 项仓位或余额偏差，是否立即以币安柜台为准执行自动校准？`)) {
+            await api(`/api/futures/accounts/${acc.id}/reconcile`, 'POST', { autoHeal: true, confirm: confirmVal() });
+            toast('🔄 币安柜台双向对账校准已完成！');
+            await renderFuturesTab(token);
+          }
+        } catch (err) {
+          toast(err.message);
+        }
+      };
+    }
     if ($('#f-panic-flatten')) {
       $('#f-panic-flatten').onclick = async () => {
         if (!confirm('确定触发「核按钮一键全平」？将立即停止 7×24h 自动滚仓、撤销全部未触发条件单，并市价全平所有持仓！')) return;
@@ -734,9 +762,12 @@ async function renderQmtTab(token) {
             <div class="toolbar">
               <button type="submit" class="primary">⚡ 开启自动实盘镜像跟单</button>
               <button type="button" id="qb-disable">关闭跟单</button>
+              <button type="button" id="qb-reconcile">🔄 实盘持仓对账</button>
+              <button type="button" id="qb-heal">⚡ 差异一键补单对齐</button>
             </div>
             <div class="error" id="q-bind-err"></div>
           </form>
+          <div id="q-reconcile-box" style="margin-top:10px"></div>
         ` : '<p class="sub">请先确保至少有 1 个 CNY 模拟账户（在模拟交易页创建）及 1 个 MiniQMT 终端配置。</p>'}
         ${liveEngineState.qBindings.length ? `
           <div class="table-scroll" style="margin-top:10px">
@@ -829,6 +860,25 @@ async function renderQmtTab(token) {
     };
     $('#q-bind-form').onsubmit = e => { e.preventDefault(); saveBind(true); };
     $('#qb-disable').onclick = () => saveBind(false);
+    const runQmtReconcile = async autoHeal => {
+      const box = $('#q-reconcile-box');
+      try {
+        const accId = $('#qb-acc').value;
+        const credId = $('#qb-cred').value;
+        const res = autoHeal
+          ? await api('/api/qmt/reconcile', 'POST', { accountId: accId, credentialId: credId, autoHeal: true, confirm: $('#qb-confirm')?.value?.trim() || undefined })
+          : await api(`/api/qmt/reconcile?accountId=${encodeURIComponent(accId)}&credentialId=${encodeURIComponent(credId)}`);
+        if (box) {
+          box.innerHTML = `<div class="notice ${res.inSync ? '' : 'warn'}"><strong>${res.inSync ? '✓ 模拟盘与 MiniQMT 实盘持仓完全一致' : ('⚠️ 检测到 ' + res.driftCount + ' 只股票存在仓位漂移')}</strong>（比例 ${res.scaleRatio}x${res.healedOrders?.length ? ' · 已自动补单 ' + res.healedOrders.length + ' 笔' : ''}）</div>` +
+            (res.items?.length ? `<div class="table-scroll" style="max-height:160px;margin-top:6px"><table><thead><tr><th>代码</th><th>源账户持仓</th><th>目标实盘股数</th><th>券商实际持仓</th><th>差额</th><th>状态</th></tr></thead><tbody>${res.items.map(it => `<tr><td><strong>${escape(it.symbol)}</strong></td><td>${it.paperQty}</td><td>${it.targetBrokerQty}</td><td>${it.actualBrokerQty}</td><td class="${it.deltaQty === 0 ? '' : 'red'}">${it.deltaQty > 0 ? '+' : ''}${it.deltaQty}</td><td>${escape(it.status)}</td></tr>`).join('')}</tbody></table></div>` : '');
+        }
+        toast(autoHeal ? `⚡ 对账自愈完成，共补发 ${res.healedOrders?.length || 0} 笔差额委托` : '持仓对账检查完成');
+      } catch (err) {
+        $('#q-bind-err').textContent = err.message;
+      }
+    };
+    if ($('#qb-reconcile')) $('#qb-reconcile').onclick = () => runQmtReconcile(false);
+    if ($('#qb-heal')) $('#qb-heal').onclick = () => runQmtReconcile(true);
   }
   if ($('#q-order-form') && selectedCred) {
     $('#q-order-form').onsubmit = async e => {
@@ -850,4 +900,140 @@ async function renderQmtTab(token) {
       }
     };
   }
+}
+
+async function renderTwapTab(token) {
+  const host = $('#live-engine-body');
+  if (!host) return;
+  try {
+    const [twRes, fAccRes, qCredRes] = await Promise.all([
+      api('/api/execution/twap'),
+      api('/api/futures/accounts'),
+      api('/api/qmt/credentials'),
+    ]);
+    if (token !== state.pageToken || liveEngineState.tab !== 'twap' || !$('#live-engine-body')) return;
+    liveEngineState.twapPlans = twRes.plans || [];
+    liveEngineState.fAccounts = fAccRes.accounts || [];
+    liveEngineState.qCreds = qCredRes.credentials || [];
+  } catch (e) {
+    host.innerHTML = empty('读取 TWAP 算法拆单中心失败：' + e.message);
+    return;
+  }
+
+  const allSpot = state.accounts || [];
+  const allFut = liveEngineState.fAccounts || [];
+  const allQmt = liveEngineState.qCreds || [];
+
+  host.innerHTML = `
+    <div class="notice">
+      <strong>⏱️ TWAP 时间加权拆单 & 动态盘口滑点保护（Limit-with-Chase Guard）</strong><br>
+      重仓单笔市价吃单容易扫穿盘口产生高额冲击成本。TWAP 引擎自动将大单拆分为 2–20 笔子单按固定间隔均匀执行，并实时监控最新价相对建单基准价的偏离幅度——一旦逆向滑点超过设定阈值（bps），自动暂停追高，待回落后再继续执行。
+    </div>
+    <div class="grid">
+      <section class="panel">
+        <div class="panel-head"><h2>新建 TWAP 算法拆单计划</h2><span class="pill">支持合约 · 股票模拟 · MiniQMT</span></div>
+        <form id="twap-create-form">
+          <div class="form-grid">
+            <div class="field"><label for="tw-venue">执行市场通道</label>
+              <select id="tw-venue">
+                <option value="futures">币安 U 本位永续合约 (futures)</option>
+                <option value="paper">A/港/美股本地模拟账户 (paper)</option>
+                <option value="qmt">A 股迅投 MiniQMT 实盘终端 (qmt)</option>
+              </select>
+            </div>
+            <div class="field"><label for="tw-acc">目标执行账户</label>
+              <select id="tw-acc"></select>
+            </div>
+            ${field('tw-sym', '标的代码（如 BTCUSDT / sh600519 / AAPL）', 'BTCUSDT', 'text', 'required maxlength="24"')}
+            <div class="field"><label for="tw-act">交易动作</label>
+              <select id="tw-act">
+                <option value="OPEN_LONG">合约开多 (OPEN_LONG)</option>
+                <option value="OPEN_SHORT">合约开空 (OPEN_SHORT)</option>
+                <option value="CLOSE">合约分批平仓 (CLOSE)</option>
+                <option value="buy">股票分批买入 (buy)</option>
+                <option value="sell">股票分批卖出 (sell)</option>
+              </select>
+            </div>
+            ${field('tw-qty', '总保证金 USDT（合约）或 总股数（股票）', 2000, 'number', 'min="10" step="any" required')}
+            ${field('tw-slices', '拆分笔数（2–20 笔）', 4, 'number', 'min="2" max="20" step="1" required')}
+            ${field('tw-iv', '每笔间隔秒数（5–300s）', 10, 'number', 'min="5" max="300" step="1" required')}
+            ${field('tw-slip', '最大允许逆向滑点保护（bps，10bps=0.1%）', 25, 'number', 'min="5" max="500" step="5" required')}
+            ${field('tw-confirm', '实盘解锁口令（Mainnet / QMT live 必填 CONFIRM）', '', 'text', 'placeholder="CONFIRM"')}
+          </div>
+          <div class="error" id="tw-err"></div>
+          <button type="submit" class="primary">⏱️ 启动 TWAP 智能拆单</button>
+        </form>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2>活跃与历史 TWAP 拆单任务（${liveEngineState.twapPlans.length}）</h2><button type="button" id="tw-refresh">↻ 刷新进度</button></div>
+        ${liveEngineState.twapPlans.length ? `
+          <div class="table-scroll" style="max-height:360px">
+            <table>
+              <thead><tr><th>通道 / 标的</th><th>动作</th><th>执行进度</th><th>基准价 / 滑点锁</th><th>状态 & 最新回报</th><th>操作</th></tr></thead>
+              <tbody>
+                ${liveEngineState.twapPlans.map(p => `<tr>
+                  <td><strong>${escape(p.symbol)}</strong><div class="mini-label">${escape(p.venue.toUpperCase())}</div></td>
+                  <td>${escape(p.action)}</td>
+                  <td><strong>${p.slices_done} / ${p.slices_total} 笔</strong><div class="mini-label">已成 ${money(p.filled_quantity)} / ${money(p.total_quantity)}</div></td>
+                  <td class="mono">${p.reference_price}<div class="mini-label">≤ ${p.max_slippage_bps} bps</div></td>
+                  <td><span class="badge ${p.status === 'completed' ? 'confirmed' : (p.status === 'paused_slippage' ? 'waiting_confirmation' : 'pending')}">${escape(p.status)}</span><div class="mini-label">${escape(p.last_note || '')}</div></td>
+                  <td>${(p.status === 'active' || p.status === 'paused_slippage') ? `<button type="button" data-tw-cancel="${escape(p.id)}">终止</button>` : '—'}</td>
+                </tr>`).join('')}
+              </tbody>
+            </table>
+          </div>
+        ` : empty('当前暂无 TWAP 算法拆单任务。')}
+      </section>
+    </div>
+  `;
+
+  const syncVenueAccounts = () => {
+    const v = $('#tw-venue').value;
+    const sel = $('#tw-acc');
+    if (!sel) return;
+    if (v === 'futures') {
+      sel.innerHTML = allFut.map(a => `<option value="${escape(a.id)}">${escape(a.name)} (${a.mode.toUpperCase()} · ${money(a.equity)} U)</option>`).join('') || '<option value="">请先创建合约账户</option>';
+      $('#tw-sym').value = 'BTCUSDT';
+      $('#tw-act').value = 'OPEN_LONG';
+    } else if (v === 'paper') {
+      sel.innerHTML = allSpot.map(a => `<option value="${escape(a.id)}">${escape(a.name)} (${a.currency} · ${money(a.cash)})</option>`).join('') || '<option value="">请先创建股票模拟账户</option>';
+      $('#tw-sym').value = 'sh600519';
+      $('#tw-act').value = 'buy';
+    } else {
+      sel.innerHTML = allQmt.map(c => `<option value="${escape(c.id)}">${escape(c.name)} (${c.mode.toUpperCase()} · ${escape(c.accountId)})</option>`).join('') || '<option value="">请先添加 MiniQMT 终端</option>';
+      $('#tw-sym').value = 'sz300750';
+      $('#tw-act').value = 'buy';
+    }
+  };
+  $('#tw-venue').onchange = syncVenueAccounts;
+  syncVenueAccounts();
+
+  $('#tw-refresh').onclick = () => renderTwapTab(token);
+  $('#twap-create-form').onsubmit = async e => {
+    e.preventDefault();
+    try {
+      await api('/api/execution/twap', 'POST', {
+        venue: $('#tw-venue').value,
+        accountId: $('#tw-acc').value,
+        symbol: $('#tw-sym').value.trim(),
+        action: $('#tw-act').value,
+        totalQuantity: Number($('#tw-qty').value),
+        slices: Number($('#tw-slices').value),
+        intervalSeconds: Number($('#tw-iv').value),
+        maxSlippageBps: Number($('#tw-slip').value),
+        confirm: $('#tw-confirm').value.trim() || undefined,
+      });
+      toast('⏱️ TWAP 算法拆单计划已启动！后台将按滑点保护逐笔执行。');
+      await renderTwapTab(token);
+    } catch (err) {
+      $('#tw-err').textContent = err.message;
+    }
+  };
+  document.querySelectorAll('[data-tw-cancel]').forEach(btn => {
+    btn.onclick = async () => {
+      await api(`/api/execution/twap/${encodeURIComponent(btn.dataset.twCancel)}/cancel`, 'POST', {});
+      toast('已终止剩余未执行的 TWAP 子单');
+      await renderTwapTab(token);
+    };
+  });
 }

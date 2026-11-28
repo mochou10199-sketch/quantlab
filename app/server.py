@@ -423,6 +423,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.server.autopilot.pro_api(self, db, user, path, body)
             if path == '/api/command/overview' and self.command == 'GET':
                 return self.command_overview(db, user)
+            if path.startswith(('/api/alerts/', '/api/risk/', '/api/execution/')):
+                return self.server.risk_ops.api(self, db, user, path, body)
             if path == '/api/performance' and self.command == 'GET':
                 return self.response(200, self.server.timings.summary(user['tenant_id']))
             if path.startswith('/api/live/'):
@@ -495,27 +497,16 @@ class Handler(BaseHTTPRequestHandler):
         f_cond_count = db.execute("SELECT count(*) FROM futures_conditional_orders WHERE tenant_id=? AND status='open'", (tenant,)).fetchone()[0]
         qmt_active_count = db.execute('SELECT count(*) FROM qmt_mirror_bindings WHERE tenant_id=? AND enabled=1', (tenant,)).fetchone()[0]
 
-        # 3. Three-market Macro Regime & Full-Market AI Top 3 Leaders
+        # 3. Three-market 4-Stage Macro Regime, Hot Sector Mainlines & Full-Market AI Top 3 Leaders
+        from auto_trader import compute_market_regime, rank_sector_leaders
         regimes = {}
         top_leaders = {}
+        sector_leaders = {}
         bench_names = {'CN': '沪深 300', 'HK': '恒生指数', 'US': '标普 500'}
         for m in ('CN', 'HK', 'US'):
-            reg = self.server.autopilot.market_regime(m) if getattr(self.server, 'autopilot', None) else {'regime': 'bull', 'exposureCap': 1.0}
-            # Fallback direct panel read if AI daemon is lazy/idle so index numbers always display
-            if 'indexClose' not in reg:
-                try:
-                    p_file = ROOT.parent / 'runtime' / 'ai_models' / 'panels' / f'{m}_5y.json'
-                    if p_file.exists():
-                        b_bars = (json.loads(p_file.read_text(encoding='utf-8')).get('benchmark') or {}).get('bars') or []
-                        cs = [float(b['close']) for b in b_bars[-25:] if b.get('close')]
-                        if len(cs) >= 20:
-                            lc, m20 = cs[-1], sum(cs[-20:]) / 20.0
-                            r5 = (lc / cs[-6] - 1.0) if len(cs) >= 6 else 0.0
-                            rg = 'defensive' if (lc < m20 * 0.97 and r5 <= -0.04) else ('caution' if (lc < m20 and r5 <= -0.015) else 'bull')
-                            reg = {'regime': rg, 'exposureCap': 0.45 if rg == 'defensive' else (0.70 if rg == 'caution' else 1.0), 'indexClose': round(lc, 2), 'ma20': round(m20, 2), 'ret5': round(r5, 4)}
-                except Exception:
-                    pass
+            reg = self.server.autopilot.market_regime(m, db=db, force_eval=True) if getattr(self.server, 'autopilot', None) else compute_market_regime([])
             regimes[m] = {'benchmarkName': bench_names[m], **reg}
+            sector_leaders[m] = rank_sector_leaders(db, m, top_n=3)
 
             leaders = []
             if getattr(self.server, 'potential', None):
@@ -534,13 +525,19 @@ class Handler(BaseHTTPRequestHandler):
                         })
             top_leaders[m] = leaders
 
+        active_twaps = db.execute("SELECT count(*) FROM twap_plans WHERE tenant_id=? AND status IN ('active','paused_slippage')", (tenant,)).fetchone()[0]
+        webhook_count = db.execute('SELECT count(*) FROM alert_webhooks WHERE tenant_id=? AND enabled=1', (tenant,)).fetchone()[0]
+
         return self.response(200, {
             'spotAccounts': spot_accounts,
             'activeSpotAutopilots': active_autopilots,
             'openConditionalOrders': open_cond_count + f_cond_count,
             'futuresAccounts': futures_accounts,
             'qmtActiveMirrors': qmt_active_count,
+            'activeTwapPlans': active_twaps,
+            'enabledWebhooks': webhook_count,
             'marketRegimes': regimes,
+            'sectorLeaders': sector_leaders,
             'aiTopLeaders': top_leaders,
         })
 
@@ -915,12 +912,15 @@ def make_server(path, port=8765, worker=True, strict_data=True):
     server.futures = FuturesService(server, APIError)
     from qmt_gateway import QMTGateway
     server.qmt = QMTGateway(server, APIError)
+    from risk_ops import RiskOpsService
+    server.risk_ops = RiskOpsService(server, APIError)
     from auto_trader import AutoTrader
     server.autopilot=AutoTrader(server,execute_paper_order,APIError)
     server.live.autopilot=server.autopilot
     if worker:
         server.autopilot.start(server.stop_worker)
         server.futures.start(server.stop_worker)
+        server.risk_ops.start(server.stop_worker)
         server.potential.start(server.stop_worker)
         server.live.start(server.stop_worker)
         def work():
