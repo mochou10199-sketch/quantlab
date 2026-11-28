@@ -80,8 +80,69 @@ def _intraday_bars(market, bars, quote, trade_date):
     return bars + [live_bar]
 
 
+def normalize_split_cliffs(bars):
+    """Causally forward-adjust unadjusted stock split / bonus-share cliffs so MA, ATR & AI signals never misfire."""
+    if not bars or len(bars) < 3:
+        return bars
+    out = [dict(b) for b in bars]
+    cum_factor = 1.0
+    # Traverse backward using unmutated `bars` to detect overnight split ratios, scaling `out[i - 1]` cleanly!
+    for i in range(len(bars) - 1, 0, -1):
+        c_prev = float(bars[i - 1].get('close') or 0.0)
+        o_cur = float(bars[i].get('open') or 0.0)
+        c_cur = float(bars[i].get('close') or 0.0)
+        if c_prev > 0 and o_cur > 0 and c_cur > 0:
+            gap_ratio = o_cur / c_prev
+            intraday_body = abs(c_cur - o_cur) / o_cur
+            if 0.05 <= gap_ratio <= 0.76 and intraday_body <= 0.095:
+                cum_factor *= gap_ratio
+        if abs(cum_factor - 1.0) > 1e-4:
+            prev_b = out[i - 1]
+            for k in ('open', 'high', 'low', 'close'):
+                if prev_b.get(k):
+                    prev_b[k] = round(float(prev_b[k]) * cum_factor, 4)
+            if prev_b.get('volume') and cum_factor > 0:
+                prev_b['volume'] = round(float(prev_b['volume']) / cum_factor, 2)
+    return out
+
+
+def detect_cn_broken_board(symbol, quote):
+    """Detect A-share Broken Limit-Up ('炸板大面') & deep intraday upper-shadow traps ('冲高回落避雷针')."""
+    res = {'isBrokenBoard': False, 'isUpperShadowTrap': False, 'pullbackFromHighPct': 0.0, 'highGainPct': 0.0}
+    if not quote:
+        return res
+    px = float(quote.get('price') or 0.0)
+    hi = float(quote.get('high') or 0.0)
+    prev = float(quote.get('previousClose') or 0.0)
+    if min(px, hi, prev) <= 0 or hi < px:
+        return res
+    sym_u = str(symbol or '').upper().split(':')[-1]
+    if sym_u.startswith(('SH688', 'SZ300', 'SZ301')):
+        limit_touch_pct = 18.8   # 20cm STAR / ChiNext board near/at limit-up
+        rally_trap_pct = 11.0
+    elif sym_u.startswith('BJ'):
+        limit_touch_pct = 28.0   # 30cm BSE board
+        rally_trap_pct = 15.0
+    else:
+        limit_touch_pct = 9.4    # 10cm Main board
+        rally_trap_pct = 6.2
+
+    high_gain_pct = (hi / prev - 1.0) * 100.0
+    cur_gain_pct = (px / prev - 1.0) * 100.0
+    pullback_pct = (hi - px) / hi * 100.0
+    res['highGainPct'] = round(high_gain_pct, 2)
+    res['pullbackFromHighPct'] = round(pullback_pct, 2)
+
+    if high_gain_pct >= limit_touch_pct and pullback_pct >= 3.2:
+        res['isBrokenBoard'] = True
+    elif high_gain_pct >= rally_trap_pct and pullback_pct >= 4.8 and cur_gain_pct <= high_gain_pct * 0.35:
+        res['isUpperShadowTrap'] = True
+    return res
+
+
 def _atr_pct(bars, period=14):
     """Compute causal 14-day ATR as a fraction of latest close."""
+    bars = normalize_split_cliffs(bars)
     if not bars or len(bars) < period + 1:
         return None
     tail = bars[-(period + 1):]
@@ -124,6 +185,7 @@ def _breakout_profile(market, symbol, raw_bars, quote=None):
         info['elasticBonus'] = 0.004
     try:
         bars = json.loads(raw_bars) if isinstance(raw_bars, str) else (raw_bars or [])
+        bars = normalize_split_cliffs(bars)
         if len(bars) < 12:
             return info
         closes = [float(b['close']) for b in bars[-22:] if b.get('close') and float(b['close']) > 0]
@@ -404,7 +466,7 @@ class AutoTrader:
         row=db.execute('SELECT bars FROM datasets WHERE tenant_id=? AND symbol=? ORDER BY imported_at DESC LIMIT 1',(tenant,market+':'+symbol)).fetchone()
         if not row:return None
         try:
-            bars=json.loads(row['bars'])
+            bars=normalize_split_cliffs(json.loads(row['bars']))
             if len(bars)<20:return None
             if quote and trade_date:
                 bars=_intraday_bars(market,bars,quote,trade_date)
@@ -911,6 +973,10 @@ class AutoTrader:
                     reason='触发半仓止盈后底仓零风险护盾离场（守住 +1.0% 保底利润）'
                 elif ai_mode in ('ai_fusion','hybrid','topk_rotation','turbo_offense') and peak_gain>=max(0.038,1.6*(atr_val or 0.024)) and gain<=0.004:
                     reason='触发浮盈保本锁利（曾涨 %+.1f%%，回落至成本保护线冷血离场）'%(peak_gain*100)
+                if not reason and market=='CN':
+                    bb_pos=detect_cn_broken_board(sym_only,q)
+                    if bb_pos['isBrokenBoard']:
+                        reason='🚨 A股高位炸板逃生锁利（日内曾冲 %+.1f%% 后回落 -%.1f%%，防天地板闷杀）'%(bb_pos['highGainPct'],bb_pos['pullbackFromHighPct'])
                 if not reason and ai_mode=='turbo_offense' and raw_pos_bars:
                     bp=_breakout_profile(market,p['symbol'].split(':',1)[-1],raw_pos_bars,q)
                     if bp['ma10'] and q['price']<bp['ma10']*0.990 and (gain<0.06 or float(q.get('changePct') or 0)<-1.8):
@@ -944,7 +1010,7 @@ class AutoTrader:
                     half_q=(avail_q//2//step_s)*step_s
                     if half_q>=min_s and (p['quantity']-half_q)>=min_s:
                         decisions.append((p['symbol'],'sell_scale1',half_q,'💰 阶梯分批止盈：浮盈 %+.1f%% 达首目标，先减半仓（%d 股）落袋锁利，留底仓零风险博翻倍主升浪'%(gain*100,half_q)))
-            filled_this_cycle=0;skip_stats={'quotePending':0,'outlookWeak':0,'aiFiltered':0,'ruleBlocked':0,'budgetOrLot':0,'corrCluster':0}
+            filled_this_cycle=0;skip_stats={'quotePending':0,'outlookWeak':0,'aiFiltered':0,'ruleBlocked':0,'budgetOrLot':0,'corrCluster':0,'brokenBoard':0}
             for symbol,side,quantity,reason in decisions:
                 if count>=config['maxDailyTrades']:break
                 real_side='sell' if side=='sell_scale1' else side
@@ -1035,6 +1101,10 @@ class AutoTrader:
                 if _exceeds_cluster_cap(db,account['tenant_id'],identity,stock,corr_cap=0.85 if ai_mode=='turbo_offense' else 0.78):skip_stats['corrCluster']+=1;continue
                 report=db.execute('SELECT result FROM potential_results WHERE tenant_id=? AND market=? AND symbol=?',(account['tenant_id'],stock['market'],stock['symbol'])).fetchone()
                 if not q or not q.get('fresh'):skip_stats['quotePending']+=1;continue
+                if market=='CN':
+                    bb_chk=detect_cn_broken_board(stock['symbol'],q)
+                    if bb_chk['isBrokenBoard'] or bb_chk['isUpperShadowTrap']:
+                        skip_stats['brokenBoard']+=1;continue
                 buy_reason='综合评分与趋势同时偏强，按当前权益分配仓位'
                 size_scale=1.0
                 if ai_mode in ('potential','hybrid'):

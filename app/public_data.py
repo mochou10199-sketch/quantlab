@@ -187,13 +187,13 @@ class PublicData:
             previous=quote['previousClose']
             if previous and previous>0:quote['changePct']=(price/previous-1)*100
             if quote_only:return {'quote':quote}
-            indicator=result['indicators']['quote'][0];closes=result['indicators'].get('adjclose',[{}])[0].get('adjclose')or indicator['close']
+            indicator=result['indicators']['quote'][0];adj_list=result['indicators'].get('adjclose',[{}])[0].get('adjclose');closes=adj_list or indicator['close']
             bars=[]
             for i,ts in enumerate(result.get('timestamp')or[]):
                 close=finite(closes[i]);volume=finite(indicator['volume'][i])
                 if close is not None and close>0:bars.append({'date':datetime.fromtimestamp(ts,timezone.utc).date().isoformat(),'close':close,'volume':volume})
-            # Keep provider OHLCV independently: adjusted close is never invented as raw OHLC.
             ohlcv=[]
+            has_adj=bool(adj_list)
             session=(meta.get('currentTradingPeriod')or{}).get('regular',{})
             session_start,session_end=session.get('start',0),session.get('end',0)
             for i,ts in enumerate(result.get('timestamp')or[]):
@@ -202,8 +202,21 @@ class PublicData:
                 quote_day=datetime.fromtimestamp(timestamp,timezone.utc).date().isoformat()
                 if day==quote_day and session_start<=time.time()<session_end:continue
                 if len(values)==5 and all(v is not None for v in values.values()) and all(values[k]>0 for k in ('open','high','low','close')) and values['volume']>=0:
-                    if values['high']>=max(values['open'],values['close'],values['low']) and values['low']<=min(values['open'],values['close']):ohlcv.append({'date':day,**values})
-            return {'bars':bars,'ohlcv':ohlcv,'quote':quote,'source':'Yahoo Finance 日线（趋势优先调整收盘价；回测 OHLCV 为原始价格）','sourceUrl':quote['sourceUrl']}
+                    if values['high']>=max(values['open'],values['close'],values['low']) and values['low']<=min(values['open'],values['close']):
+                        if has_adj and i<len(adj_list):
+                            adj_c=finite(adj_list[i])
+                            if adj_c is not None and adj_c>0:
+                                factor=adj_c/values['close']
+                                if 0.01<=factor<=50.0 and abs(factor-1.0)>1e-4:
+                                    values={
+                                        'open':round(values['open']*factor,6),
+                                        'high':round(values['high']*factor,6),
+                                        'low':round(values['low']*factor,6),
+                                        'close':round(adj_c,6),
+                                        'volume':int(round(values['volume']/factor)) if (factor<=0.65 or factor>=1.5) else values['volume'],
+                                    }
+                        ohlcv.append({'date':day,**values})
+            return {'bars':bars,'ohlcv':ohlcv,'quote':quote,'source':'Yahoo Finance 日线（'+('前复权 OHLCV 对齐' if has_adj else '原始 OHLCV')+'）','sourceUrl':quote['sourceUrl']}
         except (KeyError,TypeError,IndexError,ValueError):raise DataUnavailable('行情响应不完整') from None
 
     def sina_history(self,stock):

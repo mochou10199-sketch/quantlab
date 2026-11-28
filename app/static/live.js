@@ -71,6 +71,7 @@ async function renderFuturesTab(token) {
     ]);
     if (token !== state.pageToken || liveEngineState.tab !== 'futures' || !$('#live-engine-body')) return;
     liveEngineState.radar = radarRes.pairs || [];
+    liveEngineState.wsStream = radarRes.wsStream || null;
     liveEngineState.btcMacro = radarRes.btcMacro || null;
     liveEngineState.squeezeAlerts = radarRes.squeezeAlerts || [];
     liveEngineState.fAccounts = accRes.accounts || [];
@@ -302,6 +303,7 @@ async function renderFuturesTab(token) {
       <div class="panel-head">
         <h2>📡 币安永续合约 · 庄家订单流与 AI 多空点火雷达（${escape(liveEngineState.interval)}）</h2>
         <div class="toolbar" style="margin:0">
+          ${liveEngineState.wsStream ? `<span class="badge ${liveEngineState.wsStream.connected ? 'confirmed' : 'waiting_confirmation'}" title="${escape(liveEngineState.wsStream.endpoint || '')}">${liveEngineState.wsStream.connected ? ('⚡ WSS 1s 极速流 · ' + liveEngineState.wsStream.messagesReceived + '帧') : 'REST 轮询兜底'}</span>` : ''}
           <select id="f-radar-interval">
             ${['5m', '15m', '1h', '4h', '1d'].map(iv => `<option value="${iv}" ${liveEngineState.interval === iv ? 'selected' : ''}>${iv} 周期</option>`).join('')}
           </select>
@@ -1177,7 +1179,7 @@ async function renderArbTab(token) {
     </div>
 
     <section class="panel" style="margin-top:14px">
-      <div class="panel-head"><h2>当前持有的中性对冲套利组合（${openArbs.length}）</h2></div>
+      <div class="panel-head"><h2>当前持有的中性对冲套利组合（${openArbs.length}）</h2><span class="pill">🔒 防破腿白名单锁定 · |Z|≤0.35 自动双腿止盈</span></div>
       ${openArbs.length ? `
         <div class="table-scroll">
           <table>

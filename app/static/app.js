@@ -189,6 +189,10 @@ async function dashboard(){
           <button type="button" id="cmd-macro-quick6h">开启 6 小时议息夜护盾（CRYPTO 限 ≤2x）</button>
         </div>
         <div id="cmd-macro-list" style="margin-top:8px"></div>
+      </section>
+      <section class="panel" style="margin-top:14px">
+        <div class="panel-head"><h2>🧭 跨市场总资金调度罗盘 & 全持仓相关性热力矩阵</h2><span class="pill">肥田重耕 · 跨资产分散度诊断</span></div>
+        <div id="cmd-compass-slot"><p class="sub">正在解算 A/港/美股与永续合约四大战场动量性价比及持仓相关性矩阵…</p></div>
       </section>`;
     bindCommandRiskAndAlerts(token);
   }catch(e){
@@ -256,6 +260,30 @@ async function bindCommandRiskAndAlerts(token){
   loadMacro();
   if($('#cmd-macro-quick2h'))$('#cmd-macro-quick2h').onclick=async()=>{try{await api('/api/risk/macro-shield','POST',{title:'CPI / 非农高危防插针护盾 (2h)',marketScope:'ALL',durationMinutes:120,maxLeverageCap:3,autoBreakeven:true});toast('🛡️ 未来 2 小时防插针护盾已激活！');loadMacro();}catch(e){toast(e.message);}};
   if($('#cmd-macro-quick6h'))$('#cmd-macro-quick6h').onclick=async()=>{try{await api('/api/risk/macro-shield','POST',{title:'美联储议息夜防天地针护盾 (6h)',marketScope:'CRYPTO',durationMinutes:360,maxLeverageCap:2,autoBreakeven:true});toast('🛡️ 6 小时合约议息夜护盾已激活！');loadMacro();}catch(e){toast(e.message);}};
+  (async()=>{
+    const cslot=$('#cmd-compass-slot');if(!cslot)return;
+    try{
+      const cp=await api('/api/risk/capital-compass');
+      if(token!==state.pageToken||!$('#cmd-compass-slot'))return;
+      const bfs=cp.battlefields||[],cm=cp.correlationMatrix||{labels:[],rows:[]};
+      const corrBg=v=>v>=0.7?'rgba(239,68,68,0.22)':(v<=-0.3?'rgba(16,185,129,0.22)':'transparent');
+      cslot.innerHTML=`<div class="notice" style="margin-bottom:10px">${escape(cp.compassAdvice||'')}</div>
+        <div class="grid">
+          <div>
+            <h3>四大战场动态风险预算建议</h3>
+            <div class="table-scroll"><table><thead><tr><th>市场战场</th><th>当前状态 / 主线</th><th>性价比分</th><th>建议资金配比</th></tr></thead><tbody>
+              ${bfs.map(b=>`<tr><td><strong>${escape(b.name)}</strong></td><td>${escape(b.regime)}${b.topSector?` · <span class="mini-label">${escape(b.topSector)}</span>`:''}</td><td>${b.attractivenessScore}</td><td><strong class="green">${b.recommendedWeightPct}%</strong></td></tr>`).join('')}
+            </tbody></table></div>
+          </div>
+          <div>
+            <h3>全持仓收益相关性矩阵（分散度得分 ${cm.diversificationScore ?? '—'}/100）</h3>
+            ${cm.labels.length>=2?`<div class="table-scroll"><table><thead><tr><th>持仓标的</th>${cm.labels.map(l=>`<th class="mono">${escape(l)}</th>`).join('')}</tr></thead><tbody>
+              ${cm.rows.map(r=>`<tr><td><strong>${escape(r.symbol)}</strong></td>${r.correlations.map((v,idx)=>`<td class="mono" style="background:${idx===cm.labels.indexOf(r.symbol)?'transparent':corrBg(v)}">${v.toFixed(2)}</td>`).join('')}</tr>`).join('')}
+            </tbody></table></div>`:'<p class="sub">当前跨账户活跃持仓少于 2 个标的；建仓 ≥2 只股票/合约后将自动渲染实盘收益相关性热力矩阵。</p>'}
+          </div>
+        </div>`;
+    }catch{}
+  })();
 }
 
 const AUTO_MODE_GUIDES={

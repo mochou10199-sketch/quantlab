@@ -680,6 +680,7 @@ class BinanceFuturesClient:
         self._kline_cache = {}
         self._flow_cache = {}
         self._lock = threading.Lock()
+        self.ws_stream = None
 
     def _http_json(self, url, method='GET', headers=None, timeout=7.0):
         req_headers = {'User-Agent': SKILL_USER_AGENT, 'Accept': 'application/json', 'Accept-Encoding': 'gzip'}
@@ -717,11 +718,42 @@ class BinanceFuturesClient:
 
     def public_market_map(self, cache_ttl=4.0):
         now_m = time.monotonic()
+        ws_live = self.ws_stream.latest_quotes(max_age=5.0) if self.ws_stream else {}
+        eff_ttl = 30.0 if ws_live else cache_ttl
         with self._lock:
-            if now_m - self._ticker_cache[0] < cache_ttl and self._ticker_cache[1]:
-                return self._ticker_cache[1]
-        tickers = self._http_json(f'{MAINNET_BASE}/fapi/v1/ticker/24hr', timeout=5.0)
-        premiums = self._http_json(f'{MAINNET_BASE}/fapi/v1/premiumIndex', timeout=5.0)
+            cached_ts, cached_map = self._ticker_cache
+            if now_m - cached_ts < eff_ttl and cached_map:
+                if not ws_live:
+                    return cached_map
+                merged = {}
+                for sym, base_row in cached_map.items():
+                    w = ws_live.get(sym)
+                    if w:
+                        merged[sym] = {**base_row, 'markPrice': w['markPrice'], 'price': w['markPrice'], 'fundingRate': w['fundingRate'], 'asOf': w['asOf']}
+                    else:
+                        merged[sym] = base_row
+                return merged
+        try:
+            tickers = self._http_json(f'{MAINNET_BASE}/fapi/v1/ticker/24hr', timeout=5.0)
+            premiums = self._http_json(f'{MAINNET_BASE}/fapi/v1/premiumIndex', timeout=5.0) if not ws_live else []
+        except Exception:
+            if ws_live:
+                return {
+                    sym: {
+                        'symbol': sym,
+                        'name': FUTURES_UNIVERSE[sym]['name'],
+                        'price': w['markPrice'],
+                        'markPrice': w['markPrice'],
+                        'changePct': 0.0,
+                        'high24h': w['markPrice'],
+                        'low24h': w['markPrice'],
+                        'quoteVolume': 0.0,
+                        'fundingRate': w['fundingRate'],
+                        'asOf': w['asOf'],
+                    }
+                    for sym, w in ws_live.items() if sym in FUTURES_UNIVERSE
+                }
+            raise
         prem_map = {p['symbol']: p for p in premiums if isinstance(p, dict) and p.get('symbol')}
         out = {}
         for t in tickers:
@@ -729,8 +761,10 @@ class BinanceFuturesClient:
             if sym not in FUTURES_UNIVERSE:
                 continue
             pr = prem_map.get(sym) or {}
+            w = ws_live.get(sym)
             last_p = float(t.get('lastPrice') or 0.0)
-            mark_p = float(pr.get('markPrice') or last_p)
+            mark_p = float(w['markPrice']) if w else float(pr.get('markPrice') or last_p)
+            f_rate = float(w['fundingRate']) if w else float(pr.get('lastFundingRate') or 0.0)
             out[sym] = {
                 'symbol': sym,
                 'name': FUTURES_UNIVERSE[sym]['name'],
@@ -740,8 +774,8 @@ class BinanceFuturesClient:
                 'high24h': float(t.get('highPrice') or 0.0),
                 'low24h': float(t.get('lowPrice') or 0.0),
                 'quoteVolume': float(t.get('quoteVolume') or 0.0),
-                'fundingRate': float(pr.get('lastFundingRate') or 0.0),
-                'asOf': iso_now(),
+                'fundingRate': f_rate,
+                'asOf': w['asOf'] if w else iso_now(),
             }
         with self._lock:
             self._ticker_cache = (now_m, out)
@@ -863,6 +897,83 @@ class FuturesService:
         self.client = BinanceFuturesClient()
         self.wakeup = threading.Event()
         self._radar_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix='futures-radar')
+        from ws_stream import BinanceMarkPriceStream
+        self.ws_stream = BinanceMarkPriceStream(FUTURES_UNIVERSE.keys(), on_tick_callback=self._on_ws_tick)
+        self.client.ws_stream = self.ws_stream
+        self._last_ws_cond_check = 0.0
+
+    def _on_ws_tick(self, updated_quotes):
+        """Sub-second conditional/breakeven order wakeup driven directly by 1s WebSocket markPrice frames."""
+        now_m = time.monotonic()
+        if now_m - self._last_ws_cond_check < 0.8:
+            return
+        self._last_ws_cond_check = now_m
+        self.wakeup.set()
+
+    def evaluate_arb_pairs(self, account_id, live_map=None):
+        """Auto-close open Statistical Arbitrage / Funding Carry pairs upon mean-reversion or breakdown."""
+        with self.store.db() as db:
+            open_arbs = [dict(r) for r in db.execute("SELECT * FROM futures_arb_pairs WHERE account_id=? AND status='open'", (account_id,)).fetchall()]
+            if not open_arbs:
+                return 0
+            acc_row = db.execute('SELECT * FROM futures_accounts WHERE id=?', (account_id,)).fetchone()
+            if not acc_row:
+                return 0
+            tenant = acc_row['tenant_id']
+
+        if live_map is None:
+            try:
+                live_map = self.client.public_market_map(cache_ttl=3.0)
+            except Exception:
+                live_map = {}
+
+        closed_count = 0
+        for arb in open_arbs:
+            sym_a, sym_b = arb['leg_a_symbol'], arb['leg_b_symbol']
+            exit_reason = None
+            if arb['strategy_type'] == 'stat_arb':
+                try:
+                    ba = self.client.klines(sym_a, interval='1h', limit=70, cache_ttl=20.0)
+                    bb = self.client.klines(sym_b, interval='1h', limit=70, cache_ttl=20.0)
+                    ev = evaluate_pair_cointegration(sym_a, ba, sym_b, bb)
+                except Exception:
+                    ev = None
+                if ev:
+                    cur_z = float(ev['zScore'])
+                    entry_z = float(arb['entry_zscore']) if arb.get('entry_zscore') is not None else None
+                    tgt_z = float(arb.get('target_zscore') or 0.35)
+                    stp_z = float(arb.get('stop_zscore') or 3.6)
+                    reverted = (abs(cur_z) <= tgt_z) or (entry_z is not None and entry_z >= 1.2 and cur_z <= tgt_z) or (entry_z is not None and entry_z <= -1.2 and cur_z >= -tgt_z)
+                    if reverted:
+                        exit_reason = f'⚖️ 配对套利均值回归达标双腿止盈 (当前 Z={cur_z:+.2f}σ ≤ 目标 {tgt_z}σ)'
+                    elif abs(cur_z) >= stp_z:
+                        exit_reason = f'⚠️ 配对价差发散超界双腿止损 (当前 Z={cur_z:+.2f}σ ≥ 止损 {stp_z}σ)'
+            elif arb['strategy_type'] == 'funding_carry' and live_map:
+                ra = float((live_map.get(sym_a) or {}).get('fundingRate') or 0.0)
+                rb = float((live_map.get(sym_b) or {}).get('fundingRate') or 0.0)
+                # Net 8h carry received by (leg_a_side, leg_b_side)
+                ca = ra if arb['leg_a_side'] == 'SHORT' else -ra
+                cb = rb if arb['leg_b_side'] == 'SHORT' else -rb
+                if (ca + cb) < -0.00015:
+                    exit_reason = f'💸 费率收租组合净利差转负 ({(ca+cb)*100:+.4f}%/8h) 自动双腿平仓'
+
+            if exit_reason:
+                with self.store.db() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    cur_st = db.execute('SELECT status FROM futures_arb_pairs WHERE id=?', (arb['id'],)).fetchone()
+                    if not cur_st or cur_st['status'] != 'open':
+                        continue
+                    confirm_tok = 'CONFIRM' if acc_row['mode'] == 'mainnet' else None
+                    for sym_leg in (sym_a, sym_b):
+                        p_chk = db.execute('SELECT quantity FROM futures_positions WHERE account_id=? AND symbol=?', (account_id, sym_leg)).fetchone()
+                        if p_chk and p_chk['quantity'] > 0:
+                            fresh_acc = db.execute('SELECT * FROM futures_accounts WHERE id=?', (account_id,)).fetchone()
+                            self.execute_order(db, tenant, fresh_acc, sym_leg, 'CLOSE', reason=exit_reason, confirm=confirm_tok)
+                    db.execute("UPDATE futures_arb_pairs SET status='closed',closed_at=?,note=? WHERE id=?", (iso_now(), exit_reason[:120], arb['id']))
+                    self._event(db, account_id, 'filled', exit_reason, {'arbId': arb['id'], 'pair': f'{sym_a}/{sym_b}'})
+                    self._notify(tenant, account_id)
+                    closed_count += 1
+        return closed_count
 
     def _event(self, db, account_id, kind, message, detail=None):
         db.execute(
@@ -1442,6 +1553,7 @@ class FuturesService:
     def cycle_account(self, account_id, force=False):
         try:
             self.evaluate_conditionals(account_id)
+            self.evaluate_arb_pairs(account_id)
         except Exception:
             pass
         with self.store.db() as db:
@@ -1493,11 +1605,18 @@ class FuturesService:
                 "SELECT * FROM macro_blackout_windows WHERE tenant_id=? AND market_scope IN ('CRYPTO','ALL') AND starts_at<=? AND ends_at>=? ORDER BY max_leverage_cap ASC LIMIT 1",
                 (tenant, now_iso, now_iso),
             ).fetchone()
+            arb_rows = db.execute("SELECT leg_a_symbol,leg_b_symbol FROM futures_arb_pairs WHERE account_id=? AND status='open'", (account_id,)).fetchall()
+            arb_locked_syms = {r['leg_a_symbol'] for r in arb_rows} | {r['leg_b_symbol'] for r in arb_rows}
 
             # 1. Cold-Blooded Defense, MFE/MAE Tracking, Macro Breakeven Shield, Scale-Out & Pyramiding
             for pos in list(snap['positions']):
                 sym = pos['symbol']
                 mk = pos['markPrice']
+                # Leg-Lock Whitelist: never break a single leg of an active Delta-Neutral Arbitrage pair unless liquidation imminent!
+                if sym in arb_locked_syms:
+                    is_l_arb = pos['side'] == 'LONG'
+                    if not ((is_l_arb and mk <= pos['liquidationPrice'] * 1.005) or ((not is_l_arb) and mk >= pos['liquidationPrice'] * 0.995)):
+                        continue
                 sig = sig_map.get(sym) or {}
                 atr = float(sig.get('atrPct') or 0.015)
                 is_long = pos['side'] == 'LONG'
@@ -1585,7 +1704,7 @@ class FuturesService:
                 if len(held_syms) >= int(cfg['maxPositions']):
                     break
                 sym = item['symbol']
-                if sym in held_syms or sym in closed_this_cycle:
+                if sym in held_syms or sym in closed_this_cycle or sym in arb_locked_syms:
                     continue
                 sig = item['signal']
                 d = sig['direction']
@@ -1667,6 +1786,7 @@ class FuturesService:
                 ]
                 return handler.response(200, {
                     'interval': interval,
+                    'wsStream': self.ws_stream.status(),
                     'btcMacro': compute_btc_macro_gate(btc_item),
                     'squeezeAlerts': squeezes,
                     'pairs': pairs,
@@ -1964,9 +2084,10 @@ class FuturesService:
         raise self.error(404, '合约接口不存在')
 
     def start(self, stop_event):
+        self.ws_stream.start(stop_event)
         def loop():
             while not stop_event.is_set():
-                self.wakeup.wait(5.0)
+                self.wakeup.wait(2.5)
                 self.wakeup.clear()
                 if stop_event.is_set():
                     break
@@ -1974,12 +2095,21 @@ class FuturesService:
                     with self.store.db() as db:
                         auto_ids = [r[0] for r in db.execute('SELECT id FROM futures_accounts WHERE autopilot_enabled=1').fetchall()]
                         cond_ids = [r[0] for r in db.execute("SELECT DISTINCT account_id FROM futures_conditional_orders WHERE status='open'").fetchall()]
+                        arb_ids = [r[0] for r in db.execute("SELECT DISTINCT account_id FROM futures_arb_pairs WHERE status='open'").fetchall()]
                     for cid_acc in cond_ids:
                         if stop_event.is_set():
                             break
                         if cid_acc not in auto_ids:
                             try:
                                 self.evaluate_conditionals(cid_acc)
+                            except Exception:
+                                pass
+                    for aid_arb in arb_ids:
+                        if stop_event.is_set():
+                            break
+                        if aid_arb not in auto_ids:
+                            try:
+                                self.evaluate_arb_pairs(aid_arb)
                             except Exception:
                                 pass
                     for aid in auto_ids:

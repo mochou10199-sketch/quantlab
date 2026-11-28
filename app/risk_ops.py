@@ -664,6 +664,9 @@ class RiskOpsService:
             db.execute('DELETE FROM macro_blackout_windows WHERE id=? AND tenant_id=?', (m_blk_del[1], tenant))
             return handler.response(200, {'ok': True})
 
+        if path == '/api/risk/capital-compass' and method == 'GET':
+            return handler.response(200, self.compute_capital_compass(db, tenant))
+
         if path == '/api/optimize/walk-forward' and method == 'POST':
             return handler.response(200, self.run_walk_forward_optimizer(db, tenant, body))
 
@@ -820,6 +823,121 @@ class RiskOpsService:
                 'leaderboard': leaderboard,
             }
         raise self.error(400, '寻优目标通道必须为 futures 或 stock')
+
+    # -------------------- 5. Cross-Asset Capital Compass & Holding Correlation Matrix --------------------
+    def compute_capital_compass(self, db, tenant):
+        from auto_trader import _pearson_dict, _return_map_from_bars, rank_sector_leaders
+        regime_scores = {'super_bull': 92.0, 'bull': 72.0, 'caution': 42.0, 'defensive': 18.0}
+        battlefields = []
+        for m, label in (('CN', 'A 股（沪深京）'), ('HK', '港股（HKEX）'), ('US', '美股（NYSE/NASDAQ）')):
+            reg = self.server.autopilot.market_regime(m, db=db, force_eval=True) if getattr(self.server, 'autopilot', None) else {'regime': 'bull'}
+            secs = rank_sector_leaders(db, m, top_n=1)
+            top_heat = secs[0]['heatScore'] if secs else 55.0
+            sc = round(0.68 * regime_scores.get(reg.get('regime', 'bull'), 65.0) + 0.32 * top_heat, 1)
+            battlefields.append({
+                'market': m,
+                'name': label,
+                'regime': reg.get('regime', 'bull'),
+                'topSector': secs[0]['sector'] if secs else None,
+                'attractivenessScore': sc,
+            })
+
+        # Crypto battlefield score (Directional + Delta-Neutral Carry)
+        crypto_score = 70.0
+        crypto_mode = '多空双向滚仓 + 费率收租'
+        if getattr(self.server, 'futures', None):
+            try:
+                f_map = self.server.futures.client.public_market_map(cache_ttl=10.0)
+                from futures_engine import scan_funding_carry
+                carries = scan_funding_carry(f_map)
+                best_apr = carries[0]['annualizedYieldPct'] if carries else 10.0
+                btc_chg = abs(float((f_map.get('BTCUSDT') or {}).get('changePct') or 1.5))
+                crypto_score = min(96.0, round(62.0 + min(20.0, best_apr * 0.45) + min(14.0, btc_chg * 2.5), 1))
+                if best_apr >= 22.0 and btc_chg < 1.5:
+                    crypto_mode = f'⚖️ 横盘高息收租期（最优年化 +{best_apr:.1f}%）'
+                elif btc_chg >= 2.5:
+                    crypto_mode = f'🔥 高波动趋势爆发期（BTC 24h {btc_chg:.1f}%）'
+            except Exception:
+                pass
+        battlefields.append({
+            'market': 'CRYPTO',
+            'name': '币安 U 本位永续（多空 + 套利）',
+            'regime': crypto_mode,
+            'topSector': 'USDⓈ-M 衍生品',
+            'attractivenessScore': crypto_score,
+        })
+
+        tot_pow = sum(max(10.0, b['attractivenessScore']) ** 1.6 for b in battlefields)
+        for b in battlefields:
+            b['recommendedWeightPct'] = round(((max(10.0, b['attractivenessScore']) ** 1.6) / max(1e-9, tot_pow)) * 100.0, 1)
+        battlefields.sort(key=lambda x: x['recommendedWeightPct'], reverse=True)
+
+        # Cross-Portfolio Holding Correlation Matrix (across Spot & Futures open positions)
+        ret_series = {}  # label -> {date: return}
+        for p in db.execute(
+            'SELECT p.symbol FROM paper_positions p JOIN paper_accounts a ON a.id=p.account_id WHERE a.tenant_id=? AND p.quantity>0 LIMIT 8',
+            (tenant,),
+        ).fetchall():
+            sym = p['symbol']
+            ds = db.execute('SELECT bars FROM datasets WHERE tenant_id=? AND symbol=? ORDER BY imported_at DESC LIMIT 1', (tenant, sym)).fetchone()
+            if ds:
+                rmap = _return_map_from_bars(ds['bars'], window=40)
+                if len(rmap) >= 12:
+                    ret_series[sym] = rmap
+
+        if getattr(self.server, 'futures', None) and len(ret_series) < 10:
+            for fp in db.execute(
+                'SELECT DISTINCT p.symbol, p.side FROM futures_positions p JOIN futures_accounts a ON a.id=p.account_id WHERE a.tenant_id=? AND p.quantity>0 LIMIT 5',
+                (tenant,),
+            ).fetchall():
+                fsym = fp['symbol']
+                sign = 1.0 if fp['side'] == 'LONG' else -1.0
+                try:
+                    fbars = self.server.futures.client.klines(fsym, interval='1d', limit=42, cache_ttl=120.0)
+                    fmap = _return_map_from_bars(fbars, window=40)
+                    if len(fmap) >= 12:
+                        ret_series[f'PERP:{fsym}({fp["side"][0]})'] = {d: v * sign for d, v in fmap.items()}
+                except Exception:
+                    pass
+
+        labels = list(ret_series.keys())[:8]
+        matrix = []
+        high_corr_pairs = []
+        off_diag = []
+        for i, la in enumerate(labels):
+            row_vals = []
+            for j, lb in enumerate(labels):
+                if i == j:
+                    row_vals.append(1.0)
+                else:
+                    c = _pearson_dict(ret_series[la], ret_series[lb], min_overlap=10)
+                    c_val = round(float(c), 2) if c is not None else 0.0
+                    row_vals.append(c_val)
+                    if i < j:
+                        off_diag.append(abs(c_val))
+                        if c_val >= 0.72:
+                            high_corr_pairs.append({'pair': f'{la} ↔ {lb}', 'correlation': c_val})
+            matrix.append({'symbol': la, 'correlations': row_vals})
+
+        avg_corr = (sum(off_diag) / len(off_diag)) if off_diag else 0.0
+        div_score = round(max(10.0, min(99.0, (1.0 - avg_corr) * 100.0)), 1)
+        top_bf = battlefields[0]
+        weak_bf = battlefields[-1]
+        advice = f'🧭 肥田重耕建议：当前资金性价比最高战场为「{top_bf["name"]}」（推荐配比 {top_bf["recommendedWeightPct"]}%）；「{weak_bf["name"]}」处于相对弱势（建议压缩至 {weak_bf["recommendedWeightPct"]}% 以内或切入市场中性收租）。'
+        if high_corr_pairs:
+            advice += f' ⚠️ 检测到 {len(high_corr_pairs)} 组高相关同涨同跌持仓（如 {high_corr_pairs[0]["pair"]} r={high_corr_pairs[0]["correlation"]}），注意分散单一因子暴露。'
+
+        return {
+            'battlefields': battlefields,
+            'correlationMatrix': {
+                'labels': labels,
+                'rows': matrix,
+                'diversificationScore': div_score,
+                'highCorrelationAlerts': high_corr_pairs,
+            },
+            'compassAdvice': advice,
+            'evaluatedAt': iso_now(),
+        }
 
     def start(self, stop_event):
         def loop():
