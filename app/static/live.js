@@ -102,6 +102,7 @@ async function renderFuturesTab(token) {
                   <option value="testnet">币安模拟盘（Testnet）</option>
                   <option value="mainnet">币安合约实盘（Mainnet）</option>
                 </select>
+                <small class="mode-inline-note" id="f-acc-mode-note">本机实时仿真：零门槛免配 API Key，直接用币安真实标记价与费率体验 1x~50x 多空滚仓，新手或调参首选。</small>
               </div>
               ${field('f-acc-lev', '默认杠杆倍数（x）', 5, 'number', 'min="1" max="50" step="1" required')}
               ${field('f-acc-cash', '初始保证金（USDT）', 10000, 'number', 'min="50" max="10000000" required')}
@@ -179,9 +180,11 @@ async function renderFuturesTab(token) {
             ${field('fa-maxDrawdownPct', '账户总回撤熔断线（%）', acc.config.maxDrawdownPct, 'number', 'min="5" max="50" step="1" required')}
             <div class="field"><label for="fa-pyramid">浮盈顺势滚仓加码</label>
               <select id="fa-pyramid"><option value="1" ${acc.config.pyramidEnabled ? 'selected' : ''}>开启（浮盈达 1.5x ATR 自动顺势滚仓 1 次）</option><option value="0" ${!acc.config.pyramidEnabled ? 'selected' : ''}>关闭</option></select>
+              <small class="mode-inline-note">开启后仅在底仓脱离成本走出大趋势时用利润顺势加码 45%，并自动上移保本护盾，放大单波段暴利。</small>
             </div>
             <div class="field"><label for="fa-short">双向多空权限</label>
               <select id="fa-short"><option value="1" ${acc.config.allowShort ? 'selected' : ''}>多空全开（暴涨做多 + 暴跌做空）</option><option value="0" ${!acc.config.allowShort ? 'selected' : ''}>仅做多</option></select>
+              <small class="mode-inline-note">多空全开可在币圈瀑布暴跌行情中自动反手做空获利；若处于强牛单边市怕空头反抽可切为仅做多。</small>
             </div>
             ${isMainnet ? field('fa-confirm', '实盘解锁口令（输入 CONFIRM）', '', 'text', 'placeholder="实盘开启必须填 CONFIRM"') : ''}
           </div>
@@ -276,6 +279,17 @@ async function renderFuturesTab(token) {
     $('#f-acc-select').onchange = e => {
       liveEngineState.selectedAccountId = e.target.value;
       renderFuturesTab(token);
+    };
+  }
+  const fModeNotes = {
+    paper: '本机实时仿真：零门槛免配 API Key，直接用币安真实标记价与费率体验 1x~50x 多空滚仓，新手或调参首选。',
+    testnet: '币安 Testnet：连接官方模拟撮合网 (demo-fapi.binance.com)，用于上线实盘前核验真实 API 签名与报单链路。',
+    mainnet: '⚠️ 币安实盘主网：动用真实 USDT 保证金直连 fapi.binance.com，下单与启动滚仓均受 CONFIRM 二次口令保护。',
+  };
+  if ($('#f-acc-mode')) {
+    $('#f-acc-mode').onchange = e => {
+      const n = $('#f-acc-mode-note');
+      if (n) n.textContent = fModeNotes[e.target.value] || '';
     };
   }
   $('#f-create-acc-form').onsubmit = async e => {
@@ -436,7 +450,7 @@ async function renderQmtTab(token) {
           <form id="q-cred-form" style="margin-top:10px">
             <div class="form-grid">
               ${field('qc-name', '终端名称', '国金 QMT 极速实盘', 'text', 'required maxlength="50"')}
-              <div class="field"><label for="qc-mode">账户性质</label><select id="qc-mode"><option value="sim">券商模拟 / Dry-Run 联调 (sim)</option><option value="live">真实资金实盘 (live · 需 CONFIRM 锁)</option></select></div>
+              <div class="field"><label for="qc-mode">账户性质</label><select id="qc-mode"><option value="sim">券商模拟 / Dry-Run 联调 (sim)</option><option value="live">真实资金实盘 (live · 需 CONFIRM 锁)</option></select><small class="mode-inline-note">联调测试选 sim 无需每次输口令；正式对接实盘资金账号请选 live 开启防误触锁。</small></div>
               ${field('qc-url', '桥接服务地址', 'http://127.0.0.1:58888', 'text', 'required placeholder="如 http://192.168.1.88:58888"')}
               ${field('qc-acc', 'A 股资金账号', '88888888', 'text', 'required maxlength="32"')}
               ${field('qc-tok', '连接密钥 (X-QMT-Token)', '', 'password', 'required minlength="6" autocomplete="off"')}

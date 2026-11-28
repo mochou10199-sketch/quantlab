@@ -168,6 +168,9 @@ function decorateTerminalAuto(value){
  const panel=root.querySelector('.panel');panel.classList.add('terminal-auto-panel');panel.querySelector('h2').textContent='自动交易控制';
  const form=$('#auto-form'),grid=form.querySelector('.form-grid'),toolbar=form.querySelector('.toolbar');form.prepend(toolbar);
  const core=document.createElement('div');core.className='terminal-core-parameters';
+ const modeField=$('#auto-mode-field'),modeGuide=$('#auto-mode-guide-wrap');
+ if(modeField)core.append(modeField);
+ if(modeGuide)core.append(modeGuide);
  for(const key of ['reservePct','maxPositionPct']){
   const input=$('#auto-'+key),field=input.closest('.field'),label=field.querySelector('label');input.type='range';label.insertAdjacentHTML('beforeend',`<b>${input.value}%</b>`);input.oninput=()=>label.querySelector('b').textContent=input.value+'%';core.append(field);
  }
@@ -194,7 +197,8 @@ function updateTerminalAuto(value,syncConfig=false){
   const label=input.closest('.field').querySelector('label b');if(label)setPaperText(label,input.value+'%');
  }
  setPaperText($('#terminal-capital-budget'),(100-Number($('#auto-reservePct').value))+'%');
- setPaperDisabled(form.querySelector('button[type=submit]'),value.enabled);setPaperDisabled($('#auto-start'),value.enabled);setPaperDisabled($('#auto-stop'),!value.enabled);
+ window.syncAutoModeGuide?.($('#auto-aiMode')?.value);
+ setPaperDisabled(form.querySelector('button[type=submit]'),value.enabled);setPaperDisabled($('#auto-start'),value.enabled);setPaperDisabled($('#auto-stop'),!value.enabled);setPaperDisabled($('#auto-turbo-preset'),value.enabled);
  setPaperText($('#auto-start'),value.status==='risk_paused'?'恢复自动交易（重设风控基准）':'开启自动交易');
  if(syncConfig)$('#auto-error').textContent='';
  }

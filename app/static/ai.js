@@ -70,18 +70,21 @@ async function aiModelPage() {
                <option value="inv_vol" selected>波动率倒数（Risk Parity）</option>
                <option value="equal">等权分配（Equal Weight）</option>
              </select>
+             <small class="mode-inline-note" id="pf-weighting-note">波动率倒数：低波动稳健股权重大、高波动妖股权重小，适合追求高夏普与低回撤的机构稳健风。</small>
            </div>
            <div class="field"><label for="pf-useGru">多模型集成</label>
              <select id="pf-useGru" name="useGru">
                <option value="1" selected>LightGBM + PyTorch GRU 双家族集成</option>
                <option value="0">仅 LightGBM Alpha158（更快）</option>
              </select>
+             <small class="mode-inline-note">双家族集成融合树模型截面因子与神经网络时序记忆，样本外泛化更稳；纯 LightGBM 训练快约 3 倍。</small>
            </div>
            <div class="field"><label for="pf-neutralize">风格中性化</label>
              <select id="pf-neutralize" name="neutralize">
                <option value="1" selected>开启（波动率 + 流动性中性化）</option>
                <option value="0">关闭（仅横截面 Rank 归一化）</option>
              </select>
+             <small class="mode-inline-note">开启中性化可剥离高波动与成交额风格暴露，提纯选股 Alpha；若想纯粹追逐热门高换手龙头可关闭。</small>
            </div>
            ${field('pf-feeBps', '佣金（基点）', 3, 'number', 'min="0" max="50" step="0.5" required')}
            ${field('pf-slipBps', '滑点（基点）', 5, 'number', 'min="0" max="50" step="0.5" required')}
@@ -92,6 +95,17 @@ async function aiModelPage() {
      </section>
      <div id="ai-portfolio-result"></div>`;
 
+  const pfWeightNotes = {
+    alpha_tilt: '⚡ Alpha 倾斜加权：按 AI 预期排名与弹性指数集中重配头部高弹性龙头（单股最高 45%），适合进攻抢收益。',
+    inv_vol: '波动率倒数：低波动稳健股权重大、高波动妖股权重小，适合追求高夏普与低回撤的机构稳健风。',
+    equal: '等权分配：入选 Top-K 的每只股票平均分配资金（1/K），不偏袒波动率高低，适合作为标准对照。',
+  };
+  if ($('#pf-weighting')) {
+    $('#pf-weighting').onchange = e => {
+      const n = $('#pf-weighting-note');
+      if (n) n.textContent = pfWeightNotes[e.target.value] || '';
+    };
+  }
   const loadStatus = async () => {
     try {
       const s = await api('/api/ai/status');
