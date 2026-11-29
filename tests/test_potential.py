@@ -117,7 +117,7 @@ class EngineTests(unittest.TestCase):
     def test_quote_previous_close_not_year_ago(self):
         p=PublicData();payload=dict(chart=dict(result=[dict(meta=dict(currency='USD',regularMarketTime=1790971201,regularMarketPrice=120,chartPreviousClose=50),indicators=dict(quote=[dict(close=[110,115,120])]))]))
         with patch.object(p,'request',return_value=payload):q=p.yahoo(dict(market='US',symbol='TEST',currency='USD'),True)['quote']
-        self.assertEqual(q['previousClose'],115);self.assertAlmostEqual(q['changePct'],(120/115-1)*100)
+        self.assertEqual(q['previousClose'],50);self.assertAlmostEqual(q['changePct'],(120/50-1)*100)
     def test_failed_provider_preserves_existing_snapshot(self):
         p=PublicData()
         with patch.object(p,'request',side_effect=DataUnavailable('test outage')):

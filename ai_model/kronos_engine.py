@@ -23,6 +23,55 @@ def _future_business_dates(last_date, pred_len):
     return pd.Series(pd.bdate_range(start=start, periods=pred_len))
 
 
+def compute_probabilistic_cone(sampled_close_matrix, dates, last_close, hist_daily_vol=0.018):
+    """Compute P10 / P50 / P90 probabilistic fan cone and Upside/Downside Skewness from sampled trajectories.
+
+    `sampled_close_matrix`: shape [K, H] (K trajectories over H future steps).
+    Incorporates a minimum causal volatility floor (`0.35 * hist_daily_vol * sqrt(t)`) so small K
+    never collapses P10/P90 to zero width.
+    """
+    arr = np.asarray(sampled_close_matrix, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    k_cnt, h_len = arr.shape
+    fan = []
+    for t in range(h_len):
+        col = arr[:, t]
+        p10 = float(np.percentile(col, 10))
+        p50 = float(np.percentile(col, 50))
+        p90 = float(np.percentile(col, 90))
+        min_half_spread = last_close * max(0.003, 0.45 * float(hist_daily_vol) * math.sqrt(t + 1))
+        if (p90 - p10) < 2.0 * min_half_spread:
+            mid = p50
+            p10 = min(p10, mid - min_half_spread)
+            p90 = max(p90, mid + min_half_spread)
+        fan.append({
+            'date': str(dates[t]),
+            'p10': round(max(0.0001, p10), 4),
+            'p50': round(max(0.0001, p50), 4),
+            'p90': round(max(0.0001, p90), 4),
+        })
+    end_p10 = fan[-1]['p10']
+    end_p50 = fan[-1]['p50']
+    end_p90 = fan[-1]['p90']
+    r10 = (end_p10 / last_close - 1.0) if last_close > 0 else 0.0
+    r50 = (end_p50 / last_close - 1.0) if last_close > 0 else 0.0
+    r90 = (end_p90 / last_close - 1.0) if last_close > 0 else 0.0
+    upside = max(0.001, r90)
+    downside = max(0.002, abs(min(-0.002, r10)))
+    skew_ratio = upside / downside
+    return {
+        'sampleCount': int(k_cnt),
+        'samplePaths': int(k_cnt),
+        'p10Return': round(r10, 5),
+        'p50Return': round(r50, 5),
+        'p90Return': round(r90, 5),
+        'dispersionPct': round((r90 - r10) * 100.0, 2),
+        'upsideDownsideSkew': round(min(9.9, skew_ratio), 2),
+        'fan': fan,
+    }
+
+
 class KronosEngine:
     def __init__(self, model_id='NeoQuasar/Kronos-small', tokenizer_id='NeoQuasar/Kronos-Tokenizer-base', device=None):
         self.model_id = model_id
@@ -104,8 +153,8 @@ class KronosEngine:
             'error': self.load_error,
         }
 
-    def predict_bars(self, bars, pred_len=5, sample_count=2, temperature=0.8, lookback=256):
-        """Predict future OHLCV path from historical daily bars (no lookahead)."""
+    def predict_bars(self, bars, pred_len=5, sample_count=5, temperature=0.85, lookback=256):
+        """Predict future OHLCV path + P10/P50/P90 probabilistic cone from historical daily bars (no lookahead)."""
         if not bars or len(bars) < 20:
             raise ValueError('Kronos 推理至少需要 20 根历史日线')
         predictor = self.ensure_loaded()
@@ -115,34 +164,58 @@ class KronosEngine:
         x_df = df[['open', 'high', 'low', 'close', 'volume']].astype(float).reset_index(drop=True)
         y_ts = _future_business_dates(ts.iloc[-1], pred_len)
         last_close = float(x_df['close'].iloc[-1])
+        closes_hist = x_df['close'].values
+        rets_hist = np.diff(closes_hist[-21:]) / np.maximum(1e-9, closes_hist[-21:-1]) if len(closes_hist) >= 6 else np.array([0.018])
+        hist_vol = float(np.std(rets_hist)) if len(rets_hist) >= 2 else 0.018
 
+        k_paths = max(3, min(8, int(sample_count or 5)))
         with self._lock:
             import torch
             torch.manual_seed(42)
-            pred_df = predictor.predict(
-                df=x_df,
-                x_timestamp=ts,
-                y_timestamp=y_ts,
-                pred_len=pred_len,
-                T=temperature,
-                top_p=0.9,
-                sample_count=sample_count,
-                verbose=False,
-            )
+            if hasattr(predictor, 'predict_batch'):
+                pred_dfs = predictor.predict_batch(
+                    [x_df] * k_paths,
+                    [ts] * k_paths,
+                    [y_ts] * k_paths,
+                    pred_len=pred_len,
+                    T=temperature,
+                    top_p=0.9,
+                    sample_count=1,
+                    verbose=False,
+                )
+            else:
+                pred_dfs = [
+                    predictor.predict(df=x_df, x_timestamp=ts, y_timestamp=y_ts, pred_len=pred_len, T=temperature, top_p=0.9, sample_count=1, verbose=False)
+                    for _ in range(k_paths)
+                ]
+
+        close_mat = np.vstack([p_df['close'].values.astype(float) for p_df in pred_dfs])
+        open_med = np.median(np.vstack([p_df['open'].values.astype(float) for p_df in pred_dfs]), axis=0)
+        high_med = np.percentile(np.vstack([p_df['high'].values.astype(float) for p_df in pred_dfs]), 80, axis=0)
+        low_med = np.percentile(np.vstack([p_df['low'].values.astype(float) for p_df in pred_dfs]), 20, axis=0)
+        close_med = np.median(close_mat, axis=0)
+
+        date_strs = [pd.Timestamp(d).strftime('%Y-%m-%d') for d in pred_dfs[0].index]
+        cone = compute_probabilistic_cone(close_mat, date_strs, last_close, hist_daily_vol=hist_vol)
 
         path = []
-        for idx, row in pred_df.iterrows():
-            c = float(row['close'])
+        for idx_t, d_str in enumerate(date_strs):
+            c = float(close_med[idx_t])
+            o = float(open_med[idx_t])
+            h = max(float(high_med[idx_t]), o, c, cone['fan'][idx_t]['p90'])
+            l = min(float(low_med[idx_t]), o, c, cone['fan'][idx_t]['p10'])
             path.append({
-                'date': pd.Timestamp(idx).strftime('%Y-%m-%d'),
-                'open': round(float(row['open']), 4),
-                'high': round(float(row['high']), 4),
-                'low': round(float(row['low']), 4),
+                'date': d_str,
+                'open': round(o, 4),
+                'high': round(h, 4),
+                'low': round(max(0.0001, l), 4),
                 'close': round(c, 4),
+                'p10': cone['fan'][idx_t]['p10'],
+                'p50': cone['fan'][idx_t]['p50'],
+                'p90': cone['fan'][idx_t]['p90'],
             })
-        end_close = float(pred_df['close'].iloc[-1])
+        end_close = float(close_med[-1])
         expected_return = (end_close / last_close - 1.0) if last_close > 0 else 0.0
-        # Guard against extreme numerical drift from autoregressive sampling
         expected_return = max(-0.5, min(0.5, expected_return))
         score = max(0.0, min(100.0, 50.0 + math.tanh(expected_return / 0.05) * 45.0))
         return {
@@ -154,6 +227,7 @@ class KronosEngine:
             'predictedClose': round(end_close, 4),
             'expectedReturn': round(expected_return, 6),
             'score': round(score, 2),
+            'cone': cone,
             'path': path,
         }
 

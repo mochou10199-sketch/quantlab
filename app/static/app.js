@@ -193,7 +193,24 @@ async function dashboard(){
       <section class="panel" style="margin-top:14px">
         <div class="panel-head"><h2>🧭 跨市场总资金调度罗盘 & 全持仓相关性热力矩阵</h2><span class="pill">肥田重耕 · 跨资产分散度诊断</span></div>
         <div id="cmd-compass-slot"><p class="sub">正在解算 A/港/美股与永续合约四大战场动量性价比及持仓相关性矩阵…</p></div>
-      </section>`;
+      </section>
+      <div class="grid" style="margin-top:14px">
+        <section class="panel">
+          <div class="panel-head"><h2>🏇 多策略赛马场 & Bandit 优胜劣汰配资</h2><span class="pill">Multi-Pod Arena</span></div>
+          <div class="toolbar">
+            <button type="button" id="cmd-arena-spawn">🏇 一键组建 3 支 AI 赛马战队</button>
+            <button type="button" class="primary" id="cmd-arena-rebalance">⚡ 执行 Bandit 优胜劣汰动态调权</button>
+          </div>
+          <div id="cmd-arena-slot"><p class="sub">正在读取赛马场各战队卡玛比与 Bandit 权重…</p></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>💾 SQLCipher 加密账本快照热备中心</h2><span class="pill">AES-256-CBC · HMAC-SHA512</span></div>
+          <div class="toolbar">
+            <button type="button" class="primary" id="cmd-backup-create">🔒 一键生成加密热备并校验页级 HMAC</button>
+          </div>
+          <div id="cmd-backup-slot"><p class="sub">正在检查本地加密快照归档…</p></div>
+        </section>
+      </div>`;
     bindCommandRiskAndAlerts(token);
   }catch(e){
     if($('#command-overview-slot'))$('#command-overview-slot').innerHTML='';
@@ -284,6 +301,37 @@ async function bindCommandRiskAndAlerts(token){
         </div>`;
     }catch{}
   })();
+  const loadArena=async()=>{
+    const aslot=$('#cmd-arena-slot');if(!aslot)return;
+    try{
+      const ar=await api('/api/arena/leaderboard');
+      if(token!==state.pageToken||!$('#cmd-arena-slot'))return;
+      const pods=ar.pods||[];
+      aslot.innerHTML=`<p class="footer-note" style="margin-bottom:8px">${escape(ar.summary||'')}</p>`+(pods.length?`<div class="table-scroll" style="max-height:200px"><table><thead><tr><th>排名</th><th>战队名称 / 引擎</th><th>累计收益 / 回撤</th><th>卡玛分</th><th>Bandit 权重 / 火力系数</th></tr></thead><tbody>${pods.map(p=>`<tr><td>#${p.rank}</td><td><strong>${escape(p.name)}</strong><div class="mini-label">${escape(p.strategyLabel)} · 单票上限 ${p.currentMaxPosPct}%</div></td><td class="${p.returnPct>=0?'green':'red'}"><strong>${p.returnPct>=0?'+':''}${p.returnPct}%</strong><div class="mini-label">回撤 ${p.maxDrawdownPct}%</div></td><td class="mono">${p.calmarScore}</td><td><strong>${p.banditWeightPct}%</strong> · <span class="badge ${p.tier==='CHAMPION'?'confirmed':(p.tier==='THROTTLED'?'failed':'pending')}">${p.recommendedScale}x</span></td></tr>`).join('')}</tbody></table></div>`:'');
+    }catch{}
+  };
+  loadArena();
+  if($('#cmd-arena-spawn'))$('#cmd-arena-spawn').onclick=async()=>{try{const r=await api('/api/arena/spawn-pods','POST',{currency:'CNY',initialCash:100000});toast('🏇 已组建 '+r.created.length+' 支差异化 AI 赛马战队！');loadArena();}catch(e){toast(e.message);}};
+  if($('#cmd-arena-rebalance'))$('#cmd-arena-rebalance').onclick=async()=>{try{const r=await api('/api/arena/rebalance','POST',{});toast('⚡ Bandit 优胜劣汰配资已完成：已调整 '+r.rebalancedCount+' 支战队仓位火力上限！');loadArena();}catch(e){toast(e.message);}};
+
+  const loadBackups=async()=>{
+    const bslot=$('#cmd-backup-slot');if(!bslot)return;
+    try{
+      const bk=await api('/api/security/backups');
+      if(token!==state.pageToken||!$('#cmd-backup-slot'))return;
+      const list=bk.backups||[];
+      bslot.innerHTML=list.length?`<div class="table-scroll" style="max-height:190px"><table><thead><tr><th>加密快照文件</th><th>体积</th><th>加密与完整性标准</th><th>备份时间</th></tr></thead><tbody>${list.map(b=>`<tr><td class="mono"><strong>${escape(b.filename)}</strong></td><td>${(b.sizeBytes/1024).toFixed(1)} KB</td><td><span class="badge confirmed">${escape(b.algorithm)}</span> <span class="mini-label">${escape(b.integrity)}</span></td><td class="mini-label">${escape(new Date(b.createdAt).toLocaleString('zh-CN'))}</td></tr>`).join('')}</tbody></table></div>`:'<p class="footer-note">尚无快照归档。点击上方按钮可在不中断实盘的前提下生成经页级 HMAC-SHA512 校验的 SQLCipher 加密备份（自动保留最近 10 份）。</p>';
+    }catch{}
+  };
+  loadBackups();
+  if($('#cmd-backup-create'))$('#cmd-backup-create').onclick=async()=>{
+    const btn=$('#cmd-backup-create');btn.disabled=true;btn.textContent='正在生成加密快照并校验页级 HMAC…';
+    try{
+      const r=await api('/api/security/backups','POST',{});
+      toast(`🔒 加密备份成功：${r.filename}（SHA256 ${r.sha256.slice(0,10)}… · 校验 ${r.check}）`);
+      loadBackups();
+    }catch(e){toast(e.message);}finally{btn.disabled=false;btn.textContent='🔒 一键生成加密热备并校验页级 HMAC';}
+  };
 }
 
 const AUTO_MODE_GUIDES={

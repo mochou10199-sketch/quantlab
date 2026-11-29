@@ -59,6 +59,7 @@ FUTURES_DEFAULTS = {
     'scaleOutEnabled': True,
     'allowShort': True,
     'volTargetEnabled': True,
+    'exchangeHardStopEnabled': True,
     'executionStyle': 'taker_instant',
     'maxDrawdownPct': 22.0,
     'dailyLossPct': 10.0,
@@ -1041,6 +1042,8 @@ class FuturesService:
                 unrealizedPnl=round(upnl, 2),
                 roePct=round(roe * 100.0, 2),
                 liquidationPrice=round(liq, FUTURES_UNIVERSE.get(pos['symbol'], {}).get('priceDec', 4)),
+                hardStopPrice=pos.get('hard_stop_price'),
+                exchangeSlProtected=bool(pos.get('exchange_sl_order_id')),
             )
             total_margin += pos['margin']
             total_upnl += upnl
@@ -1326,6 +1329,15 @@ class FuturesService:
             fill_price = round(mark_price * (0.9997 if close_side == 'SELL' else 1.0003), spec['priceDec'])
             if mode in ('testnet', 'mainnet'):
                 _, cred_cfg = self._credential(db, tenant, account_row['credential_id'])
+                if action == 'CLOSE' and pos['exchange_sl_order_id']:
+                    try:
+                        self.client.signed_request(
+                            'DELETE', '/fapi/v1/order',
+                            {'symbol': symbol, 'orderId': pos['exchange_sl_order_id']},
+                            cred_cfg['apiKey'], cred_cfg['secretKey'], testnet=(mode == 'testnet'),
+                        )
+                    except Exception:
+                        pass
                 resp = self.client.signed_request(
                     'POST', '/fapi/v1/order',
                     {'symbol': symbol, 'side': close_side, 'type': 'MARKET', 'quantity': qty, 'reduceOnly': 'true', 'newClientOrderId': client_oid},
@@ -1433,15 +1445,56 @@ class FuturesService:
         if pos and pos['quantity'] > 0:
             tot_q = pos['quantity'] + qty
             avg_entry = (pos['entry_price'] * pos['quantity'] + fill_price * qty) / tot_q
+            eff_entry = round(avg_entry, spec['priceDec'])
             peak = max(pos['peak_price'], fill_price) if target_side == 'LONG' else min(pos['peak_price'], fill_price)
             db.execute(
                 'UPDATE futures_positions SET quantity=?,entry_price=?,leverage=?,margin=?,peak_price=?,pyramid_count=pyramid_count+1,updated_at=? WHERE account_id=? AND symbol=?',
-                (round(tot_q, 6), round(avg_entry, spec['priceDec']), lev, round(pos['margin'] + actual_margin, 4), peak, iso_now(), account_row['id'], symbol),
+                (round(tot_q, 6), eff_entry, lev, round(pos['margin'] + actual_margin, 4), peak, iso_now(), account_row['id'], symbol),
             )
         else:
+            eff_entry = fill_price
             db.execute(
                 'INSERT INTO futures_positions(account_id,symbol,side,quantity,entry_price,leverage,margin,peak_price,worst_price,pyramid_count,opened_at,updated_at,scale_out_stage) VALUES(?,?,?,?,?,?,?,?,?,0,?,?,0)',
                 (account_row['id'], symbol, target_side, qty, fill_price, lev, round(actual_margin, 4), fill_price, fill_price, iso_now(), iso_now()),
+            )
+
+        hard_sl_px = None
+        sl_oid = None
+        if cfg.get('exchangeHardStopEnabled', True):
+            stop_dist = max(0.004, min(0.25, float(cfg.get('stopLossRoePct', 6.0)) / 100.0 / max(1, lev)))
+            hard_sl_px = round(eff_entry * (1.0 - stop_dist if target_side == 'LONG' else 1.0 + stop_dist), spec['priceDec'])
+            if mode in ('testnet', 'mainnet'):
+                if pos and pos['exchange_sl_order_id']:
+                    try:
+                        self.client.signed_request(
+                            'DELETE', '/fapi/v1/order',
+                            {'symbol': symbol, 'orderId': pos['exchange_sl_order_id']},
+                            cred_cfg['apiKey'], cred_cfg['secretKey'], testnet=(mode == 'testnet'),
+                        )
+                    except Exception:
+                        pass
+                try:
+                    sl_resp = self.client.signed_request(
+                        'POST', '/fapi/v1/order',
+                        {
+                            'symbol': symbol,
+                            'side': 'SELL' if target_side == 'LONG' else 'BUY',
+                            'type': 'STOP_MARKET',
+                            'stopPrice': hard_sl_px,
+                            'closePosition': 'true',
+                            'workingType': 'MARK_PRICE',
+                            'newClientOrderId': make_client_order_id(),
+                        },
+                        cred_cfg['apiKey'], cred_cfg['secretKey'], testnet=(mode == 'testnet'),
+                    )
+                    sl_oid = str((sl_resp or {}).get('orderId') or 'ex_sl_active')
+                except Exception:
+                    sl_oid = None
+            else:
+                sl_oid = 'sim_sl_' + uuid.uuid4().hex[:10]
+            db.execute(
+                'UPDATE futures_positions SET hard_stop_price=?,exchange_sl_order_id=? WHERE account_id=? AND symbol=?',
+                (hard_sl_px, sl_oid, account_row['id'], symbol),
             )
 
         oid = 'ford_' + uuid.uuid4().hex
@@ -1449,11 +1502,11 @@ class FuturesService:
             'INSERT INTO futures_orders VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (oid, tenant, account_row['id'], client_oid, symbol, order_side, target_side, 0, qty, fill_price, lev, round(fee, 4), 0.0, mode, reason, ex_oid, iso_now()),
         )
-        self._event(db, account_row['id'], 'filled', reason, {'symbol': symbol, 'action': action, 'side': target_side, 'quantity': qty, 'price': fill_price, 'leverage': lev})
+        self._event(db, account_row['id'], 'filled', reason, {'symbol': symbol, 'action': action, 'side': target_side, 'quantity': qty, 'price': fill_price, 'leverage': lev, 'hardStopPrice': hard_sl_px, 'exchangeSlOrderId': sl_oid})
         if getattr(self.server, 'risk_ops', None):
             cat = 'squeeze' if ('轧空' in reason or '多杀多' in reason) else 'fill'
-            self.server.risk_ops.notify_async(tenant, cat, f'合约成交：{symbol} {action} ({lev}x)', f'成交价 {fill_price} · 数量 {qty} · {reason}', {'accountId': account_row['id'], 'symbol': symbol, 'action': action})
-        return {'orderId': oid, 'clientOrderId': client_oid, 'price': fill_price, 'quantity': qty, 'leverage': lev}
+            self.server.risk_ops.notify_async(tenant, cat, f'合约成交：{symbol} {action} ({lev}x)', f'成交价 {fill_price} · 数量 {qty} · 硬止损 {hard_sl_px or "未设"} · {reason}', {'accountId': account_row['id'], 'symbol': symbol, 'action': action})
+        return {'orderId': oid, 'clientOrderId': client_oid, 'price': fill_price, 'quantity': qty, 'leverage': lev, 'hardStopPrice': hard_sl_px, 'exchangeSlOrderId': sl_oid}
 
     def market_radar(self, interval='15m'):
         live_map = self.client.public_market_map()
@@ -1645,6 +1698,8 @@ class FuturesService:
                 close_reason = None
                 if (is_long and mk <= pos['liquidationPrice']) or ((not is_long) and mk >= pos['liquidationPrice']):
                     close_reason = f'⚠️ 触及强平价格线 ({pos["liquidationPrice"]}) 强制减仓平仓'
+                elif pos.get('hard_stop_price') and ((is_long and mk <= float(pos['hard_stop_price'])) or ((not is_long) and mk >= float(pos['hard_stop_price']))):
+                    close_reason = f'🔒 触发柜台级断网防爆硬止损线 ({pos["hard_stop_price"]})'
                 elif roe_pct <= -float(cfg['stopLossRoePct']):
                     close_reason = f'冷血硬止损斩仓（保证金 ROE {roe_pct:+.1f}% 触及 -{cfg["stopLossRoePct"]}% 红线）'
                 elif move_from_entry <= -hard_stop_move:
@@ -1978,6 +2033,7 @@ class FuturesService:
             merged['scaleOutEnabled'] = bool(merged.get('scaleOutEnabled', True))
             merged['allowShort'] = bool(merged.get('allowShort', True))
             merged['volTargetEnabled'] = bool(merged.get('volTargetEnabled', True))
+            merged['exchangeHardStopEnabled'] = bool(merged.get('exchangeHardStopEnabled', True))
             if merged.get('executionStyle') not in ('taker_instant', 'maker_priority'):
                 merged['executionStyle'] = 'taker_instant'
             if merged.get('interval') not in ('5m', '15m', '1h', '4h'):

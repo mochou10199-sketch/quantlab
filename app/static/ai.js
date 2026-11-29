@@ -144,8 +144,9 @@ async function aiModelPage() {
           </div>
           ${s.available ? `
             <div class="stats">
-              ${stat('Kronos-small', k.loaded ? '已加载' : (k.weightsCached ? '权重已缓存（按需加载）' : '未下载'), `设备 ${k.device || '待加载'} · 24.7M 参数`)}
-              ${stat('Alpha158 因子', lgbm.featureCount || 158, 'Qlib 量价因子体系')}
+              ${stat('Kronos-small 概率锥', k.loaded ? '已加载（多轨迹采样）' : (k.weightsCached ? '权重已缓存（按需加载）' : '未下载'), `设备 ${k.device || '待加载'} · P10/P50/P90 扇形`)}
+              ${stat('LightGBM + TreeSHAP', lgbm.featureCount || 158, 'Qlib Alpha158 + 逐票归因')}
+              ${stat('PyTorch AlphaGRU', s.gru ? '三模实时共振就绪' : '按需加载', '15 日深度时序记忆网络')}
               ${stat('训练任务', tr.running ? `训练中 (${tr.total ? Math.round((tr.progress / tr.total) * 100) + '%' : '进行中'})` : '空闲', escape(tr.stage || '等待指令'))}
             </div>
             ${tr.running && tr.total > 0 ? `<div style="margin-top:10px;background:var(--line);border-radius:6px;height:8px;overflow:hidden;"><div style="width:${Math.min(100, Math.round((tr.progress / tr.total) * 100))}%;height:100%;background:var(--primary);transition:width .3s;"></div></div><p class="mini-label" style="margin-top:4px;">进度 ${tr.progress} / ${tr.total} · ${escape(tr.stage || '')}</p>` : ''}
@@ -291,44 +292,149 @@ function renderPortfolioResult(r) {
   plot($('#portfolio-nav-chart'), r.curve.map(c => ({ date: c.date, equity: c.portfolio * 100, benchmark: (c.index ?? c.benchmark) * 100 })));
 }
 
+function plotProbabilisticCone(canvas, k) {
+  if (!canvas || !k?.path?.length) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth || 720;
+  const h = 230;
+  canvas.width = w * dpr;
+  canvas.height = h * dpr;
+  canvas.style.height = h + 'px';
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, w, h);
+
+  const baseClose = Number(k.lastClose || k.path[0].close || 1);
+  const pts = [
+    { label: k.lastDate || 'T0', p10: baseClose, p50: baseClose, p90: baseClose },
+    ...k.path.map(p => ({
+      label: p.date,
+      p10: Number(p.p10 ?? p.low ?? p.close),
+      p50: Number(p.p50 ?? p.close),
+      p90: Number(p.p90 ?? p.high ?? p.close),
+    })),
+  ];
+  const vals = pts.flatMap(p => [p.p10, p.p50, p.p90]);
+  const lo = Math.min(...vals) * 0.994;
+  const hi = Math.max(...vals) * 1.006;
+  const span = Math.max(1e-6, hi - lo);
+  const padL = 58, padR = 22, padT = 18, padB = 28;
+  const xAt = i => padL + (i / Math.max(1, pts.length - 1)) * (w - padL - padR);
+  const yAt = v => padT + (1 - (v - lo) / span) * (h - padT - padB);
+
+  // Reference baseline
+  ctx.strokeStyle = 'rgba(148,163,184,0.35)';
+  ctx.setLineDash([4, 4]);
+  ctx.beginPath();
+  ctx.moveTo(padL, yAt(baseClose));
+  ctx.lineTo(w - padR, yAt(baseClose));
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // P10-P90 Shaded Fan Cone
+  ctx.fillStyle = 'rgba(37, 99, 235, 0.16)';
+  ctx.beginPath();
+  pts.forEach((p, i) => { if (i === 0) ctx.moveTo(xAt(i), yAt(p.p90)); else ctx.lineTo(xAt(i), yAt(p.p90)); });
+  for (let i = pts.length - 1; i >= 0; i--) ctx.lineTo(xAt(i), yAt(pts[i].p10));
+  ctx.closePath();
+  ctx.fill();
+
+  // P90 & P10 dashed bounds
+  const drawBound = (key, color) => {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.4;
+    ctx.setLineDash([5, 3]);
+    ctx.beginPath();
+    pts.forEach((p, i) => { if (i === 0) ctx.moveTo(xAt(i), yAt(p[key])); else ctx.lineTo(xAt(i), yAt(p[key])); });
+    ctx.stroke();
+    ctx.setLineDash([]);
+  };
+  drawBound('p90', '#10b981');
+  drawBound('p10', '#ef4444');
+
+  // P50 Median Trajectory
+  ctx.strokeStyle = '#2563eb';
+  ctx.lineWidth = 2.6;
+  ctx.beginPath();
+  pts.forEach((p, i) => { if (i === 0) ctx.moveTo(xAt(i), yAt(p.p50)); else ctx.lineTo(xAt(i), yAt(p.p50)); });
+  ctx.stroke();
+
+  ctx.fillStyle = '#64748b';
+  ctx.font = '11px system-ui, sans-serif';
+  ctx.fillText(hi.toFixed(2), 6, padT + 6);
+  ctx.fillText(baseClose.toFixed(2), 6, yAt(baseClose) + 4);
+  ctx.fillText(lo.toFixed(2), 6, h - padB);
+  ctx.fillText(pts[0].label, padL, h - 8);
+  ctx.fillText(pts[pts.length - 1].label, Math.max(padL + 60, w - padR - 68), h - 8);
+}
+
 function renderAIPredictResult(r) {
   const dirColor = r.direction === 'up' ? 'green' : r.direction === 'down' ? 'red' : '';
   const k = r.kronos;
   const l = r.lgbm;
+  const g = r.gru;
+  const cone = k?.cone;
+  const votes = r.votes || {};
+  const shap = r.shapDrivers || l?.shapDrivers || [];
   $('#ai-predict-result').innerHTML = `
     <section class="panel">
       <div class="panel-head">
-        <h2>${escape(r.market)}:${escape(r.symbol)} · AI 融合预测结果</h2>
-        <span class="badge ${r.direction === 'up' ? 'confirmed' : r.direction === 'down' ? 'failed' : 'pending'}">${escape(r.label)}</span>
+        <h2>${escape(r.market)}:${escape(r.symbol)} · 三模实时共振 & 概率锥归因报告</h2>
+        <div>
+          ${votes.summary ? `<span class="pill" style="margin-right:6px">🗳️ ${escape(votes.summary)}</span>` : ''}
+          <span class="badge ${r.direction === 'up' ? 'confirmed' : r.direction === 'down' ? 'failed' : 'pending'}">${escape(r.label)}</span>
+        </div>
       </div>
       <div class="stats">
-        ${stat('融合评分', r.score.toFixed(1) + ' / 100', `模式 ${r.mode} · 权重 LGBM ${r.weights.lgbm} / Kronos ${r.weights.kronos}`, dirColor)}
-        ${stat(`融合预测 ${r.horizon} 日收益`, pct(r.fusedReturn), '加权融合预期收益', dirColor)}
-        ${stat('LightGBM Alpha158', l ? pct(l.expectedReturn) : '未参与', l ? `评分 ${l.score} · 158 维因子` : '需训练或日线≥65')}
-        ${stat('Kronos-small K线', k ? pct(k.expectedReturn) : '未参与', k ? `评分 ${k.score} · 终值 ${money(k.predictedClose)} (${k.device})` : '未启用')}
+        ${stat('三模融合评分', r.score.toFixed(1) + ' / 100', `模式 ${r.mode} · 权重 L${r.weights.lgbm}/G${r.weights.gru ?? 0}/K${r.weights.kronos}`, dirColor)}
+        ${stat(`融合预测 ${r.horizon} 日收益`, pct(r.fusedReturn), `偏度修正系数 ${(r.skewMultiplier ?? 1).toFixed(2)}x`, dirColor)}
+        ${stat('LightGBM Alpha158', l ? pct(l.expectedReturn) : '未参与', l ? `评分 ${l.score} · TreeSHAP 已解算` : '需训练或日线≥65')}
+        ${stat('PyTorch AlphaGRU', g ? pct(g.expectedReturn) : '未参与', g ? `评分 ${g.score} · 15日时序深度记忆` : '按需热启动')}
       </div>
+      ${cone ? `
+        <div class="stats" style="margin-top:10px">
+          ${stat('Kronos P10 悲观下沿', pct(cone.p10Return), '90% 置信下界防尾部踩踏', cone.p10Return >= 0 ? 'green' : 'red')}
+          ${stat('Kronos P50 中位路径', pct(cone.p50Return), `多轨迹采样 (${cone.sampleCount || 5} 条)`, cone.p50Return >= 0 ? 'green' : 'red')}
+          ${stat('Kronos P90 乐观上沿', pct(cone.p90Return), `分歧离散度 ${cone.dispersionPct}%`, cone.p90Return >= 0 ? 'green' : 'red')}
+          ${stat('上下行赔率偏度 (Skew)', cone.upsideDownsideSkew + 'x', cone.upsideDownsideSkew >= 1.5 ? '🔥 正向高赔率肥尾（加分）' : (cone.upsideDownsideSkew < 0.8 ? '⚠️ 下行肥尾陷阱（自动降权）' : '均衡赔率分布'), cone.upsideDownsideSkew >= 1.3 ? 'green' : (cone.upsideDownsideSkew < 0.8 ? 'red' : ''))}
+        </div>
+        <h3 style="margin-top:14px">📐 Kronos-small P10 / P50 / P90 概率锥扇形图（实线 P50 中位 · 绿虚线 P90 上沿 · 红虚线 P10 下沿）</h3>
+        <canvas id="ai-cone-chart" class="chart" aria-label="Kronos 概率锥扇形预测图"></canvas>
+      ` : ''}
       ${r.warnings?.length ? `<div class="notice warn">${r.warnings.map(escape).join('；')}</div>` : ''}
-      ${k?.path?.length ? `
-        <h3>Kronos-small 未来 ${k.horizon} 个交易日预测路径（基准收盘 ${money(k.lastClose)} · ${escape(k.lastDate)}）</h3>
+      ${shap.length ? `
+        <h3>🔍 单票 TreeSHAP 驱动因子可解释性归因（这只票为什么${r.direction === 'up' ? '看多' : (r.direction === 'down' ? '看空' : '中性')}？）</h3>
         <div class="table-scroll">
           <table>
-            <thead><tr><th>预测日期</th><th>预测开盘</th><th>预测最高</th><th>预测最低</th><th>预测收盘</th><th>相对基准</th></tr></thead>
-            <tbody>${k.path.map(p => {
-              const chg = k.lastClose ? (p.close / k.lastClose - 1) : 0;
-              return `<tr><td>${escape(p.date)}</td><td>${money(p.open)}</td><td>${money(p.high)}</td><td>${money(p.low)}</td><td><strong>${money(p.close)}</strong></td><td class="${chg >= 0 ? 'green' : 'red'}">${pct(chg)}</td></tr>`;
+            <thead><tr><th>因子代码 & 金融含义</th><th>当前截面值</th><th>单票 SHAP 收益贡献</th><th>多空推力条</th></tr></thead>
+            <tbody>${shap.map(d => {
+              const maxAbs = Math.max(0.0005, ...shap.map(x => Math.abs(x.shap || 0)));
+              const barW = Math.min(100, Math.round((Math.abs(d.shap || 0) / maxAbs) * 100));
+              const isPos = (d.shap || 0) >= 0;
+              return `<tr>
+                <td><strong>${escape(d.label || d.name)}</strong> <code class="mini-label">${escape(d.name)}</code></td>
+                <td class="mono">${d.value == null ? '—' : d.value}</td>
+                <td class="${isPos ? 'green' : 'red'}"><strong>${isPos ? '+' : ''}${((d.shap || 0) * 100).toFixed(2)}%</strong></td>
+                <td style="min-width:150px"><div style="background:var(--line);border-radius:4px;height:8px;overflow:hidden"><div style="width:${barW}%;height:100%;background:${isPos ? '#10b981' : '#ef4444'}"></div></div></td>
+              </tr>`;
             }).join('')}</tbody>
           </table>
         </div>
       ` : ''}
-      ${l?.topFactorValues?.length ? `
-        <h3>LightGBM 关键 Alpha158 因子当前值</h3>
+      ${k?.path?.length ? `
+        <h3>Kronos-small 未来 ${k.horizon} 个交易日逐日分位路径（基准收盘 ${money(k.lastClose)} · ${escape(k.lastDate)}）</h3>
         <div class="table-scroll">
           <table>
-            <thead><tr><th>因子名</th><th>当前值</th><th>模型增益占比</th></tr></thead>
-            <tbody>${l.topFactorValues.map(f => `<tr><td><code>${escape(f.name)}</code></td><td>${f.value == null ? '—' : f.value}</td><td>${(f.gainShare * 100).toFixed(2)}%</td></tr>`).join('')}</tbody>
+            <thead><tr><th>预测日期</th><th>P10 下沿</th><th>P50 中位收盘</th><th>P90 上沿</th><th>最高 / 最低</th><th>中位相对涨跌</th></tr></thead>
+            <tbody>${k.path.map(p => {
+              const mid = p.p50 ?? p.close;
+              const chg = k.lastClose ? (mid / k.lastClose - 1) : 0;
+              return `<tr><td>${escape(p.date)}</td><td class="red">${money(p.p10 ?? p.low)}</td><td><strong>${money(mid)}</strong></td><td class="green">${money(p.p90 ?? p.high)}</td><td>${money(p.high)} / ${money(p.low)}</td><td class="${chg >= 0 ? 'green' : 'red'}">${pct(chg)}</td></tr>`;
+            }).join('')}</tbody>
           </table>
         </div>
       ` : ''}
       <p class="footer-note">${escape(r.disclaimer || '')}</p>
     </section>`;
+  if (cone && $('#ai-cone-chart')) plotProbabilisticCone($('#ai-cone-chart'), k);
 }

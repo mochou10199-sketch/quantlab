@@ -213,11 +213,16 @@ class LiveData:
         # One refresh per source symbol, shared across workspaces. No fake replacement on failure.
         due=[]if maintenance_only else[s for key,s in targets.items()if monotonic-self.last_quotes.get(key,-1000)>=QUOTE_INTERVAL_SECONDS]
         asian=[s for s in due if s['market']in ('CN','HK')]
+        asian_fallback=[]
         for start in range(0,len(asian),100):
             chunk=asian[start:start+100]
             try:quotes=self.provider.batch_quotes(chunk)
             except Exception:quotes={}
-            for stock in chunk:self.refresh_quote(stock,quotes.get((stock['market'],stock['symbol'])),True,attempt_started=monotonic)
+            for stock in chunk:
+                q=quotes.get((stock['market'],stock['symbol']))
+                if q:self.refresh_quote(stock,q,True,attempt_started=monotonic)
+                else:asian_fallback.append(stock)
+        if asian_fallback:list(self.quote_executor.map(self.refresh_quote,asian_fallback))
         us_due=[stock for stock in due if stock['market']=='US']
         if us_due:
             us_fallback=[]

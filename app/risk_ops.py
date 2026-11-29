@@ -703,6 +703,24 @@ class RiskOpsService:
                 return handler.response(200, {'applied': True, 'venue': 'stock', 'accountId': acc_id, 'config': merged})
             raise self.error(400, '不支持的目标通道')
 
+        if path == '/api/arena/leaderboard' and method == 'GET':
+            return handler.response(200, self.arena_leaderboard(db, tenant))
+
+        if path == '/api/arena/spawn-pods' and method == 'POST':
+            db.execute('BEGIN IMMEDIATE')
+            return handler.response(201, self.spawn_arena_pods(db, tenant, body))
+
+        if path == '/api/arena/rebalance' and method == 'POST':
+            db.execute('BEGIN IMMEDIATE')
+            return handler.response(200, self.rebalance_arena_bandit(db, tenant))
+
+        if path == '/api/security/backups':
+            if method == 'GET':
+                return handler.response(200, self.list_encrypted_backups())
+            if method == 'POST':
+                self.store.throttle('encrypted-backup:' + user['id'], 10)
+                return handler.response(201, self.create_encrypted_backup(db))
+
         raise self.error(404, '风控与智能执行接口不存在')
 
     # -------------------- 4. Walk-Forward Anti-Overfitting Optimizer --------------------
@@ -937,6 +955,257 @@ class RiskOpsService:
             },
             'compassAdvice': advice,
             'evaluatedAt': iso_now(),
+        }
+
+    # -------------------- 6. Multi-Strategy Bandit Arena & Auto-Allocator --------------------
+    def arena_leaderboard(self, db, tenant):
+        from trade_analytics import analyze_paper_orders
+        pods = []
+        for acc in db.execute('SELECT * FROM paper_accounts WHERE tenant_id=? ORDER BY created_at ASC', (tenant,)).fetchall():
+            pos_rows = db.execute('SELECT symbol,quantity,cost FROM paper_positions WHERE account_id=? AND quantity>0', (acc['id'],)).fetchall()
+            mkt_val = 0.0
+            for pr in pos_rows:
+                parts = pr['symbol'].split(':', 1)
+                q = self.server.live.fresh_quote(db, *parts) if (len(parts) == 2 and getattr(self.server, 'live', None)) else None
+                px = float(q['price']) if (q and q.get('price')) else (float(pr['cost']) / max(1, int(pr['quantity'])))
+                mkt_val += px * int(pr['quantity'])
+            eq = float(acc['cash']) + mkt_val
+            init_c = max(1.0, float(acc['initial_cash']))
+            ret_pct = (eq / init_c - 1.0) * 100.0
+            dd_row = db.execute('SELECT max(drawdown) FROM paper_equity_snapshots WHERE account_id=?', (acc['id'],)).fetchone()
+            snap_dd = float(dd_row[0] or 0.0) * 100.0 if dd_row and dd_row[0] is not None else 0.0
+            max_dd_pct = max(snap_dd, max(0.0, -ret_pct))
+            ords = [dict(r) for r in db.execute('SELECT symbol,side,quantity,price,fee,filled_at FROM paper_orders WHERE account_id=? ORDER BY rowid ASC', (acc['id'],)).fetchall()]
+            ana = analyze_paper_orders(ords, init_c)
+            win_rate = ana.get('winRate')
+            ctrl = db.execute('SELECT enabled,status,config FROM paper_autopilot WHERE account_id=?', (acc['id'],)).fetchone()
+            cfg = json.loads(ctrl['config']) if ctrl and ctrl['config'] else {}
+            ai_mode = cfg.get('aiMode', 'potential')
+            calmar = (ret_pct / max(2.5, max_dd_pct)) + ((float(win_rate) - 0.5) * 6.0 if win_rate is not None else 0.0)
+            pods.append({
+                'accountId': acc['id'],
+                'venue': 'paper',
+                'name': acc['name'],
+                'currency': acc['currency'],
+                'strategyLabel': ai_mode,
+                'autopilotEnabled': bool(ctrl and ctrl['enabled']),
+                'equity': round(eq, 2),
+                'returnPct': round(ret_pct, 2),
+                'maxDrawdownPct': round(max_dd_pct, 2),
+                'winRate': round(float(win_rate), 4) if win_rate is not None else None,
+                'profitFactor': ana.get('profitFactor'),
+                'currentMaxPosPct': float(cfg.get('maxPositionPct', 20.0)),
+                'banditScale': float(cfg.get('banditScale', 1.0)),
+                'calmarScore': round(calmar, 3),
+            })
+
+        if getattr(self.server, 'futures', None):
+            try:
+                live_map = self.server.futures.client.public_market_map(cache_ttl=10.0)
+            except Exception:
+                live_map = {}
+            for fr in db.execute('SELECT * FROM futures_accounts WHERE tenant_id=? ORDER BY created_at ASC', (tenant,)).fetchall():
+                sn = self.server.futures._account_snapshot(db, fr, live_map=live_map)
+                ret_pct = float(sn['totalReturnPct'])
+                dd_row = db.execute('SELECT max(drawdown) FROM futures_equity_snapshots WHERE account_id=?', (fr['id'],)).fetchone()
+                snap_dd = float(dd_row[0] or 0.0) * 100.0 if dd_row and dd_row[0] is not None else 0.0
+                max_dd_pct = max(snap_dd, max(0.0, -ret_pct))
+                win_rate = sn['analytics'].get('winRate')
+                calmar = (ret_pct / max(3.0, max_dd_pct)) + ((float(win_rate) - 0.5) * 6.0 if win_rate is not None else 0.0)
+                fcfg = sn.get('config') or {}
+                pods.append({
+                    'accountId': sn['id'],
+                    'venue': 'futures',
+                    'name': sn['name'],
+                    'currency': 'USDT',
+                    'strategyLabel': f'perp_{sn["leverage"]}x',
+                    'autopilotEnabled': bool(sn['autopilotEnabled']),
+                    'equity': sn['equity'],
+                    'returnPct': round(ret_pct, 2),
+                    'maxDrawdownPct': round(max_dd_pct, 2),
+                    'winRate': round(float(win_rate), 4) if win_rate is not None else None,
+                    'profitFactor': sn['analytics'].get('profitFactor'),
+                    'currentMaxPosPct': float(fcfg.get('marginPct', 35.0)),
+                    'banditScale': float(fcfg.get('banditScale', 1.0)),
+                    'calmarScore': round(calmar, 3),
+                })
+
+        if pods:
+            exps = [math.exp(max(-3.5, min(3.5, p['calmarScore'] / 2.0))) for p in pods]
+            tot_e = sum(exps) or 1.0
+            eq_w = 100.0 / len(pods)
+            for p, ex in zip(pods, exps):
+                bw = (ex / tot_e) * 100.0
+                p['banditWeightPct'] = round(bw, 1)
+                ratio = bw / max(1e-6, eq_w)
+                rec_scale = round(max(0.65, min(1.35, ratio ** 0.55)), 2)
+                p['recommendedScale'] = rec_scale
+                p['tier'] = 'CHAMPION' if rec_scale >= 1.12 else ('THROTTLED' if rec_scale <= 0.88 else 'CORE')
+            pods.sort(key=lambda x: (x['calmarScore'], x['returnPct']), reverse=True)
+            for idx, p in enumerate(pods, 1):
+                p['rank'] = idx
+
+        summary = (
+            f'当前共 {len(pods)} 支策略战队同台竞技；头名「{pods[0]["name"]}」夏普/卡玛分 {pods[0]["calmarScore"]:+.2f}，Bandit 推荐火力系数 {pods[0]["recommendedScale"]}x。'
+            if pods else '尚未创建赛马战队；可点击一键组建 3 支差异化 AI 战队同场竞技。'
+        )
+        return {
+            'podCount': len(pods),
+            'pods': pods,
+            'summary': summary,
+            'evaluatedAt': iso_now(),
+        }
+
+    def spawn_arena_pods(self, db, tenant, body):
+        from auto_trader import DEFAULTS as AUTO_DEFAULTS
+        currency = str(body.get('currency') or 'CNY').upper()
+        if currency not in ('CNY', 'HKD', 'USD'):
+            raise self.error(400, '赛马场账户币种需为 CNY、HKD 或 USD')
+        init_cash = max(1000.0, min(1e9, float(body.get('initialCash') or 100000.0)))
+        auto_start = bool(body.get('autoStart', False))
+        presets = [
+            ('⚡ 赛马战队A · 全攻全守龙头', {**AUTO_DEFAULTS, 'aiMode': 'turbo_offense', 'maxPositionPct': 35, 'baseMaxPositionPct': 35, 'maxPositions': 3, 'stopLossPct': 7, 'trailingPct': 8, 'takeProfitPct': 120, 'reservePct': 10}),
+            ('🧠 赛马战队B · 三模共振波段', {**AUTO_DEFAULTS, 'aiMode': 'ai_fusion', 'maxPositionPct': 25, 'baseMaxPositionPct': 25, 'maxPositions': 4, 'stopLossPct': 7.5, 'trailingPct': 9, 'takeProfitPct': 35, 'reservePct': 15}),
+            ('🏛️ 赛马战队C · 迷你幻方轮动', {**AUTO_DEFAULTS, 'aiMode': 'topk_rotation', 'maxPositionPct': 20, 'baseMaxPositionPct': 20, 'maxPositions': 6, 'stopLossPct': 8, 'trailingPct': 10, 'takeProfitPct': 30, 'reservePct': 18}),
+        ]
+        existing_names = {r['name'] for r in db.execute('SELECT name FROM paper_accounts WHERE tenant_id=? AND currency=?', (tenant, currency)).fetchall()}
+        created = []
+        stamp = iso_now()
+        for base_name, cfg in presets:
+            name = base_name if base_name not in existing_names else f'{base_name} #{uuid.uuid4().hex[:4]}'
+            aid = 'paper_' + uuid.uuid4().hex[:12]
+            db.execute('INSERT INTO paper_accounts VALUES (?,?,?,?,?,?,?)', (aid, tenant, name, currency, init_cash, init_cash, stamp))
+            db.execute('INSERT INTO paper_equity_snapshots VALUES (?,?,?,?,?,?,?)', (aid, stamp, init_cash, init_cash, 0.0, init_cash, 0.0))
+            db.execute(
+                'INSERT INTO paper_autopilot(account_id,tenant_id,enabled,config,status,updated_at) VALUES (?,?,?,?,?,?)',
+                (aid, tenant, 1 if auto_start else 0, json.dumps(cfg), 'running' if auto_start else 'stopped', stamp),
+            )
+            created.append({'accountId': aid, 'name': name, 'currency': currency, 'aiMode': cfg['aiMode'], 'initialCash': init_cash})
+        if auto_start and getattr(self.server, 'autopilot', None):
+            self.server.autopilot.wakeup.set()
+        return {'created': created, 'leaderboard': self.arena_leaderboard(db, tenant)}
+
+    def rebalance_arena_bandit(self, db, tenant):
+        from auto_trader import DEFAULTS as AUTO_DEFAULTS
+        from futures_engine import FUTURES_DEFAULTS
+        board = self.arena_leaderboard(db, tenant)
+        adjustments = []
+        stamp = iso_now()
+        for pod in board['pods']:
+            scale = float(pod['recommendedScale'])
+            aid = pod['accountId']
+            if pod['venue'] == 'paper':
+                ctrl = db.execute('SELECT * FROM paper_autopilot WHERE account_id=?', (aid,)).fetchone()
+                cfg = {**AUTO_DEFAULTS, **(json.loads(ctrl['config']) if ctrl and ctrl['config'] else {})}
+                base_p = float(cfg.get('baseMaxPositionPct') or cfg.get('maxPositionPct', 20.0))
+                new_p = round(max(6.0, min(55.0, base_p * scale)), 1)
+                cfg['baseMaxPositionPct'] = base_p
+                cfg['maxPositionPct'] = new_p
+                cfg['banditScale'] = scale
+                en = int(ctrl['enabled']) if ctrl else 0
+                st = ctrl['status'] if ctrl else 'stopped'
+                db.execute(
+                    'INSERT INTO paper_autopilot(account_id,tenant_id,enabled,config,status,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(account_id) DO UPDATE SET config=excluded.config,updated_at=excluded.updated_at',
+                    (aid, tenant, en, json.dumps(cfg), st, stamp),
+                )
+                adjustments.append({'accountId': aid, 'name': pod['name'], 'venue': 'paper', 'tier': pod['tier'], 'scale': scale, 'newMaxPositionPct': new_p})
+            elif pod['venue'] == 'futures':
+                frow = db.execute('SELECT * FROM futures_accounts WHERE id=? AND tenant_id=?', (aid, tenant)).fetchone()
+                if not frow:
+                    continue
+                fcfg = {**FUTURES_DEFAULTS, **json.loads(frow['config_json'] or '{}')}
+                base_m = float(fcfg.get('baseMarginPct') or fcfg.get('marginPct', 35.0))
+                new_m = round(max(8.0, min(55.0, base_m * scale)), 1)
+                fcfg['baseMarginPct'] = base_m
+                fcfg['marginPct'] = new_m
+                fcfg['banditScale'] = scale
+                db.execute('UPDATE futures_accounts SET config_json=?,updated_at=? WHERE id=?', (json.dumps(fcfg), stamp, aid))
+                adjustments.append({'accountId': aid, 'name': pod['name'], 'venue': 'futures', 'tier': pod['tier'], 'scale': scale, 'newMarginPct': new_m})
+        return {
+            'rebalancedCount': len(adjustments),
+            'adjustments': adjustments,
+            'leaderboard': self.arena_leaderboard(db, tenant),
+        }
+
+    # -------------------- 7. SQLCipher Encrypted Ledger Hot-Backup --------------------
+    def _backup_dir(self):
+        import os
+        bdir = self.store.security.path.parent / 'backups'
+        bdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(bdir, 0o700)
+        except Exception:
+            pass
+        return bdir
+
+    def list_encrypted_backups(self):
+        bdir = self._backup_dir()
+        files = sorted(bdir.glob('quant_backup_*.db'), key=lambda p: p.stat().st_mtime, reverse=True)
+        items = []
+        for f in files[:15]:
+            st = f.stat()
+            items.append({
+                'filename': f.name,
+                'sizeBytes': st.st_size,
+                'createdAt': datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+                'algorithm': 'AES-256-CBC',
+                'integrity': 'HMAC-SHA512 per page',
+            })
+        return {'backups': items, 'retentionLimit': 10}
+
+    def create_encrypted_backup(self, db=None):
+        import os
+        if db is not None:
+            try:
+                db.commit()
+            except Exception:
+                pass
+        bdir = self._backup_dir()
+        stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '_' + uuid.uuid4().hex[:6]
+        fname = f'quant_backup_{stamp}.db'
+        target = bdir / fname
+        src_conn = self.store.security.connect()
+        try:
+            src_conn.isolation_level = None
+            quoted_target = str(target).replace("'", "''")
+            try:
+                src_conn.execute(f"VACUUM INTO '{quoted_target}'")
+            except Exception:
+                key_hex = self.store.security._key.hex()
+                src_conn.execute(f"ATTACH DATABASE '{quoted_target}' AS backup_db KEY \"x'{key_hex}'\"")
+                try:
+                    src_conn.execute("SELECT sqlcipher_export('backup_db')")
+                finally:
+                    src_conn.execute("DETACH DATABASE backup_db")
+        finally:
+            src_conn.close()
+
+        os.chmod(target, 0o600)
+        raw_bytes = target.read_bytes()
+        if raw_bytes[:16] == b'SQLite format 3\x00':
+            target.unlink(missing_ok=True)
+            raise RuntimeError('安全阻断：备份文件未加密，已立即销毁')
+        verify = self.store.security.check(target)
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+
+        # Prune older backups beyond latest 10
+        all_files = sorted(bdir.glob('quant_backup_*.db'), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old_f in all_files[10:]:
+            try:
+                old_f.unlink()
+            except Exception:
+                pass
+
+        return {
+            'filename': fname,
+            'sizeBytes': len(raw_bytes),
+            'sha256': digest,
+            'encrypted': bool(verify.get('encrypted')),
+            'algorithm': verify.get('algorithm', 'AES-256-CBC'),
+            'integrity': verify.get('integrity', 'HMAC-SHA512 per page'),
+            'cipherVersion': verify.get('cipherVersion'),
+            'check': verify.get('check', 'passed'),
+            'createdAt': iso_now(),
         }
 
     def start(self, stop_event):

@@ -61,6 +61,7 @@ class AIHandler(BaseHTTPRequestHandler):
                 'status': 'ok',
                 'kronos': self.server.kronos.status(),
                 'lgbm': self.server.lgbm.status(),
+                'gru': self.server.fusion.gru.status() if getattr(self.server.fusion, 'gru', None) else {},
                 'rankings': ranks,
             })
         if path == '/train/status':

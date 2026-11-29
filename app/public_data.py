@@ -173,7 +173,10 @@ class PublicData:
     def yahoo(self,stock,quote_only=False,fast=False):
         ticker=stock.get('ticker') or self.yahoo_symbol(stock)
         chart_query='?interval=1m&range=1d' if quote_only else '?interval=1d&range=1y'
-        value=self.request('https://query1.finance.yahoo.com/v8/finance/chart/'+urllib.parse.quote(ticker,safe='')+chart_query,timeout=QUOTE_HTTP_TIMEOUT_SECONDS if fast else 12,attempts=QUOTE_HTTP_ATTEMPTS if fast else 2,minimum_interval=QUOTE_REQUEST_MIN_INTERVAL_SECONDS if fast else 0.35)
+        chart_path='/v8/finance/chart/'+urllib.parse.quote(ticker,safe='')+chart_query
+        options=dict(timeout=QUOTE_HTTP_TIMEOUT_SECONDS if fast else 12,attempts=QUOTE_HTTP_ATTEMPTS if fast else 2,minimum_interval=QUOTE_REQUEST_MIN_INTERVAL_SECONDS if fast else 0.35)
+        try:value=self.request('https://query1.finance.yahoo.com'+chart_path,**options)
+        except DataUnavailable:value=self.request('https://query2.finance.yahoo.com'+chart_path,**options)
         try:
             result=value['chart']['result'][0];meta=result['meta'];currency=meta.get('currency')
             if currency and currency!=stock['currency']:raise DataUnavailable('行情币种与股票市场不一致')
@@ -181,7 +184,11 @@ class PublicData:
             if price is None or price<=0:raise DataUnavailable('无有效行情')
             raw_closes=result['indicators']['quote'][0].get('close')or[]
             valid_closes=[finite(p) for p in raw_closes if finite(p) is not None]
-            previous_close=finite(meta.get('previousClose')) or (valid_closes[-2] if len(valid_closes)>1 else None)
+            # Intraday chart bars are minutes, so their penultimate close is not
+            # the previous trading day's close. Prefer the market metadata.
+            previous_close=finite(meta.get('previousClose'))
+            if not previous_close:
+                previous_close=(finite(meta.get('chartPreviousClose')) if quote_only else (valid_closes[-2] if len(valid_closes)>1 else None))
             quote={'price':price,'previousClose':previous_close,'changePct':None,'pe':None,'pb':None,'asOf':datetime.fromtimestamp(timestamp,timezone.utc).isoformat(),'fetchedAt':iso_now(),'realtimeCertified':False,'source':'Yahoo Finance 公开行情','sourceUrl':'https://finance.yahoo.com/quote/'+urllib.parse.quote(ticker),'currency':currency or stock['currency']}
             quote.update(open=finite(meta.get('regularMarketOpen')),high=finite(meta.get('regularMarketDayHigh')),low=finite(meta.get('regularMarketDayLow')),volume=finite(meta.get('regularMarketVolume')),volumeUnit='股',amount=None,amountUnit=stock['currency'],turnoverPct=None,marketCap=finite(meta.get('marketCap')),marketCapUnit=stock['currency'],orderBook={'bids':[],'asks':[],'volumeUnit':'股','source':'未提供'})
             previous=quote['previousClose']
@@ -272,7 +279,10 @@ class PublicData:
             except DataUnavailable:pass
         try:return self.yahoo(stock)
         except DataUnavailable:
-            if stock['market']=='US':raise
+            if stock['market']=='US':
+                # Tencent sometimes uses a provider-specific code; resolve it
+                # from its quote rather than assuming it matches the ticker.
+                return self.tencent_ohlcv(stock)
             symbol=stock['symbol'] if stock['market']=='CN' else 'hk'+stock['symbol']
             try:
                 history=self.tencent_history(symbol)

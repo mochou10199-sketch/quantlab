@@ -220,6 +220,9 @@ async function renderFuturesTab(token) {
             <div class="field"><label for="fa-execstyle">报单手续费优化模式</label>
               <select id="fa-execstyle"><option value="maker_priority" ${acc.config.executionStyle === 'maker_priority' ? 'selected' : ''}>Post-Only 挂单优先（Maker 1.5bps 省60%+手续费）</option><option value="taker_instant" ${acc.config.executionStyle !== 'maker_priority' ? 'selected' : ''}>市价闪电吃单（Taker 4.0bps 零延迟成交）</option></select>
             </div>
+            <div class="field"><label for="fa-hardstop">🔒 交易所原生断网硬止损 (STOP_MARKET)</label>
+              <select id="fa-hardstop"><option value="1" ${acc.config.exchangeHardStopEnabled !== false ? 'selected' : ''}>开启（开仓同步挂载币安柜台级硬止损，断电断网亦防插针爆仓）</option><option value="0" ${acc.config.exchangeHardStopEnabled === false ? 'selected' : ''}>关闭（仅依赖本机轮询止损）</option></select>
+            </div>
             ${isMainnet ? field('fa-confirm', '实盘解锁口令（输入 CONFIRM）', '', 'text', 'placeholder="实盘开启必须填 CONFIRM"') : ''}
           </div>
           <div class="toolbar">
@@ -251,7 +254,7 @@ async function renderFuturesTab(token) {
                     <td><span class="badge ${p.side === 'LONG' ? 'confirmed' : 'failed'}">${p.side === 'LONG' ? '做多' : '做空'} ${p.leverage}x</span></td>
                     <td>${p.quantity}<div class="mini-label">${money(p.margin)}U</div></td>
                     <td>${p.entry_price}<div class="mini-label">现 ${p.markPrice}</div></td>
-                    <td class="red">${p.liquidationPrice}</td>
+                    <td class="red">${p.liquidationPrice}${p.hardStopPrice ? `<div class="mini-label"><span class="green">🔒 硬止损 ${p.hardStopPrice}</span></div>` : ''}</td>
                     <td><div class="mini-label">滚仓 ${p.pyramid_count}次 · ${p.scale_out_stage ? '已锁半仓✓' : '满编'}<br>资金费 ${(p.fundingAccrued >= 0 ? '+' : '') + Number(p.fundingAccrued || 0).toFixed(3)}U ${p.adverseFundingWarning ? '<b class="red">⚠️逆向高费率</b>' : ''}</div></td>
                     <td class="${p.unrealizedPnl >= 0 ? 'green' : 'red'}"><strong>${p.unrealizedPnl >= 0 ? '+' : ''}${money(p.unrealizedPnl)} U</strong><div class="mini-label">${p.roePct >= 0 ? '+' : ''}${p.roePct}% ROE</div></td>
                     <td>
@@ -565,6 +568,7 @@ async function renderFuturesTab(token) {
       pyramidEnabled: $('#fa-pyramid').value === '1',
       allowShort: $('#fa-short').value === '1',
       volTargetEnabled: $('#fa-voltarget') ? $('#fa-voltarget').value === '1' : true,
+      exchangeHardStopEnabled: $('#fa-hardstop') ? $('#fa-hardstop').value === '1' : true,
       executionStyle: $('#fa-execstyle') ? $('#fa-execstyle').value : 'taker_instant',
     });
     const sendAuto = async enabled => {

@@ -506,6 +506,37 @@ class LGBMAlphaEngine:
                 'value': round(float(val), 4) if pd.notna(val) and math.isfinite(float(val)) else None,
                 'gainShare': item['gainShare'],
             })
+
+        # Exact TreeSHAP local feature attribution on latest bar (`pred_contrib=True`)
+        shap_drivers = []
+        try:
+            with self._lock:
+                booster = self._boosters.get(market.upper())
+            if booster is not None:
+                x_last = feats[FEATURE_NAMES].iloc[-1:].values.astype(np.float32)
+                contribs = booster.predict(x_last, num_iteration=booster.best_iteration, pred_contrib=True)[0]
+                feat_contribs = contribs[:len(FEATURE_NAMES)]
+                ranked_idx = np.argsort(np.abs(feat_contribs))[::-1][:6]
+                for idx_f in ranked_idx:
+                    c_val = float(feat_contribs[idx_f])
+                    if abs(c_val) < 1e-6:
+                        continue
+                    fn = FEATURE_NAMES[idx_f]
+                    fv = latest_row.get(fn)
+                    shap_drivers.append({
+                        'name': fn,
+                        'label': _explain_factor_name(fn),
+                        'value': round(float(fv), 4) if pd.notna(fv) and math.isfinite(float(fv)) else None,
+                        # `shap` is the public contract consumed by the UI and
+                        # documented in the Wave 4 interface.  Keep the older
+                        # alias for callers that adopted the first draft.
+                        'shap': round(c_val, 6),
+                        'shapImpact': round(c_val, 6),
+                        'direction': 'bullish' if c_val > 0 else 'bearish',
+                    })
+        except Exception:
+            shap_drivers = []
+
         return {
             'model': f'LightGBM-Alpha158-{market.upper()}',
             'horizon': meta.get('horizon', 5),
@@ -514,4 +545,64 @@ class LGBMAlphaEngine:
             'trainedAt': meta.get('trainedAt'),
             'oosMetrics': meta.get('oosMetrics'),
             'topFactorValues': top_signals,
+            'shapDrivers': shap_drivers,
+            '_feats': feats,
         }
+
+
+def _explain_factor_name(fname):
+    """Map Alpha158 feature codes to stable, human-readable Chinese labels.
+
+    Training metadata from older model files may contain either the canonical
+    ``ROC5`` spelling or Qlib-style ``roc_5`` names, so normalize separators
+    and case before matching.  Longest-prefix matching prevents ``MAX`` and
+    ``MIN`` from being incorrectly classified as the generic ``MA`` family.
+    """
+    raw_name = str(fname or '').strip()
+    normalized = raw_name.upper().replace('_', '')
+    prefixes = {
+        'VSUMP': '成交量上行变化占比',
+        'VSUMN': '成交量下行变化占比',
+        'VSUMD': '主动放量净强度',
+        'WVMA': '量价波动能量',
+        'VSTD': '成交量波动率',
+        'CORD': '量价变化一致性',
+        'CNTP': '上涨K线占比',
+        'CNTN': '下跌K线占比',
+        'CNTD': '阴阳线胜率净差',
+        'SUMP': '上涨动量占比',
+        'SUMN': '下跌动量占比',
+        'SUMD': '多空动量净强度',
+        'IMAX': '区间最高点位置',
+        'IMIN': '区间最低点位置',
+        'IMXD': '高低点相对位置',
+        'QTLU': '区间上分位价格',
+        'QTLD': '区间下分位价格',
+        'RANK': '区间价格分位',
+        'ROC': '价格涨跌幅',
+        'MA': '均线乖离度',
+        'STD': '收益率波动率',
+        'BETA': '趋势线性斜率',
+        'RSQR': '趋势拟合优度R²',
+        'RESI': '趋势回归残差',
+        'MAX': '区间最高价距离',
+        'MIN': '区间最低价距离',
+        'RSV': '区间强弱分位(RSV)',
+        'CORR': '量价相关性',
+        'CORD': '量变价变一致性',
+        'CNTD': '阴阳线胜率净差',
+        'SUMD': '多空动量净强度',
+        'VMA': '成交量均量比',
+        'WVMA': '量价波动能量',
+        'VSUMD': '主动放量净强度',
+        'KMID': '日K实体多空力度',
+        'KLEN': '日内振幅强度',
+        'KUP': '上影线抛压比',
+        'KLOW': '下影线承接比',
+        'KSFT': '收盘重心偏移',
+    }
+    for pfx, desc in sorted(prefixes.items(), key=lambda item: len(item[0]), reverse=True):
+        if normalized.startswith(pfx):
+            win = normalized[len(pfx):]
+            return f'{win}日{desc}' if win.isdigit() else desc
+    return raw_name

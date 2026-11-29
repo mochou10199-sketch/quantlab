@@ -423,7 +423,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.server.autopilot.pro_api(self, db, user, path, body)
             if path == '/api/command/overview' and self.command == 'GET':
                 return self.command_overview(db, user)
-            if path.startswith(('/api/alerts/', '/api/risk/', '/api/execution/', '/api/optimize/')):
+            if path.startswith(('/api/alerts/', '/api/risk/', '/api/execution/', '/api/optimize/', '/api/arena/')) or path == '/api/security/backups':
                 return self.server.risk_ops.api(self, db, user, path, body)
             if path == '/api/performance' and self.command == 'GET':
                 return self.response(200, self.server.timings.summary(user['tenant_id']))

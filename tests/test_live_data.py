@@ -85,6 +85,19 @@ class LiveTests(unittest.TestCase):
         with patch.object(self.server.live,'refresh_directories'),patch.object(self.server.live.provider,'batch_quotes')as batch,patch.object(self.server.live.provider,'quote')as get_quote:
             self.server.live.process_cycle(maintenance_only=True)
             batch.assert_not_called();get_quote.assert_not_called()
+    def test_asian_batch_missing_quotes_use_individual_fallback(self):
+        hk={**STOCK,'market':'HK','symbol':'00700','exchange':'HKEX','currency':'HKD'}
+        with self.server.store.db() as db:
+            db.execute('INSERT INTO market_stocks VALUES (?,?,?,?,?,?,?,?)',(*[hk[k] for k in ('market','symbol','name','exchange','currency','sector','source')],datetime.now(timezone.utc).isoformat()))
+            tenant=db.execute("SELECT tenant_id FROM users WHERE username='alice'").fetchone()[0]
+            for stock in (STOCK,hk):db.execute('INSERT INTO live_subscriptions VALUES(?,?,?,?,?)',(tenant,stock['market'],stock['symbol'],0,time.time()+90))
+        def fallback(stock):return {**quote(),'currency':stock['currency']}
+        with patch.object(self.server.live.provider,'batch_quotes',return_value={}),patch.object(self.server.live.provider,'quote',side_effect=fallback) as get_quote,patch.object(self.server.autopilot,'watches',return_value=[]):
+            self.server.live.process_cycle(quotes_only=True)
+        self.assertEqual(get_quote.call_count,2)
+        with self.server.store.db() as db:
+            self.assertIsNotNone(self.server.live.fresh_quote(db,'CN',STOCK['symbol']))
+            self.assertIsNotNone(self.server.live.fresh_quote(db,'HK',hk['symbol']))
     def test_status_subscription_and_performance_agree_on_interval(self):
         self.assertEqual(self.request('/api/live/status',user=self.a)[1]['quoteIntervalSeconds'],1)
         self.assertEqual(self.request('/api/live/subscribe','POST',dict(market='CN',symbols=[STOCK['symbol']]),self.a)[1]['quoteIntervalSeconds'],1)
