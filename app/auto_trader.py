@@ -2,6 +2,7 @@
 import json
 import hashlib
 import math
+import queue
 import re
 import threading
 import time
@@ -404,6 +405,7 @@ class AutoTrader:
     def __init__(self,server,execute,error):
         self.server=server;self.store=server.store;self.execute=execute;self.error=error
         self.wakeup=threading.Event();self.prepare_wakeup=threading.Event();self.dirty_lock=threading.Lock();self.dirty_markets={}
+        self._ai_jobs=queue.Queue(maxsize=64);self._ai_lock=threading.Lock();self._ai_pending=set();self._ai_results={};self._ai_worker_started=False
     def quote_committed(self,market):
         with self.dirty_lock:self.dirty_markets.setdefault(market,time.perf_counter_ns())
         self.wakeup.set()
@@ -460,6 +462,38 @@ class AutoTrader:
         if handler.command=='POST':
             self.prepare_wakeup.set();self.wakeup.set();self.server.paper_events.publish(user['tenant_id'],identity)
         return result
+    def _async_ai(self, key, operation, ttl=45):
+        """Return only fresh results; run slow model calls away from trading locks."""
+        now=time.monotonic()
+        with self._ai_lock:
+            cached=self._ai_results.get(key)
+            if cached and now-cached[0] < (ttl if cached[1] is not None else 30):
+                return cached[1]
+            if key not in self._ai_pending:
+                try:
+                    self._ai_jobs.put_nowait((key,operation,now))
+                    self._ai_pending.add(key)
+                except queue.Full:
+                    pass
+            if not self._ai_worker_started:
+                self._ai_worker_started=True
+                threading.Thread(target=self._ai_work,daemon=True,name='paper-ai-predictions').start()
+        return None
+    def _ai_work(self):
+        while True:
+            key,operation,queued_at=self._ai_jobs.get()
+            try:
+                result=operation() if time.monotonic()-queued_at < 15 else None
+            except Exception:
+                result=None
+            with self._ai_lock:
+                self._ai_results[key]=(queued_at,result)
+                self._ai_pending.discard(key)
+                if len(self._ai_results)>512:
+                    oldest=min(self._ai_results,key=lambda k:self._ai_results[k][0])
+                    del self._ai_results[oldest]
+            self._ai_jobs.task_done()
+            if result is not None:self.wakeup.set()
     def ai_signal(self,db,tenant,market,symbol,quote=None,trade_date=None):
         ai=getattr(self.server,'ai',None)
         if not ai:return None
@@ -468,9 +502,12 @@ class AutoTrader:
         try:
             bars=normalize_split_cliffs(json.loads(row['bars']))
             if len(bars)<20:return None
-            if quote and trade_date:
-                bars=_intraday_bars(market,bars,quote,trade_date)
-            return ai.predict(market,symbol,bars,horizon=5,use_kronos=True,cache_ttl=120)
+            if quote and trade_date:bars=_intraday_bars(market,bars,quote,trade_date)
+            last=bars[-1]
+            # Bucket prices conservatively so a material move invalidates old predictions.
+            price=float(last.get('close') or 0)
+            key=('predict',tenant,market,symbol,last.get('date'),len(bars),round(math.log(price)/0.003) if price>0 else 0)
+            return self._async_ai(key,lambda:ai.predict(market,symbol,bars,horizon=5,use_kronos=True,cache_ttl=120))
         except Exception:
             return None
     def market_regime(self,market,db=None,force_eval=False):
@@ -516,8 +553,7 @@ class AutoTrader:
     def topk_rankings(self,market):
         ai=getattr(self.server,'ai',None)
         if not ai:return None
-        try:return ai.portfolio_rankings(market,cache_ttl=120)
-        except Exception:return None
+        return self._async_ai(('rankings',market),lambda:ai.portfolio_rankings(market,cache_ttl=120))
     def candidates(self,db,tenant,currency,threshold,ai_mode='potential'):
         values=[]
         seen=set()
@@ -852,44 +888,13 @@ class AutoTrader:
         return result
     def _cycle(self,identity,force=False):
         with self.store.db()as db:
-            account=db.execute('SELECT * FROM paper_accounts WHERE id=?',(identity,)).fetchone();control=db.execute('SELECT * FROM paper_autopilot WHERE account_id=?',(identity,)).fetchone()
-            if not control or not control['enabled']:return
+            account=db.execute('SELECT * FROM paper_accounts WHERE id=?',(identity,)).fetchone()
+            control=db.execute('SELECT * FROM paper_autopilot WHERE account_id=?',(identity,)).fetchone()
+            if not account or not control or not control['enabled']:return
             config=json.loads(control['config'])
             if not force and time.time()-control['last_run']<config['intervalSeconds']:return
             pre_market=MARKET[account['currency']]
-            pre_mode=config.get('aiMode','potential')
-            pre_sess=trading.session(pre_market)
-            pre_warm=[]
-            missing_ds=[]
-            live_ready=bool(getattr(self.server,'ai',None) and getattr(self.server.ai,'auto_start',False))
-            if pre_sess['canFill']:
-                held_syms=[r['symbol'].split(':',1) for r in db.execute('SELECT symbol FROM paper_positions WHERE account_id=? AND quantity>0',(identity,)) if ':' in r['symbol']]
-                cands_pre=self.candidates(db,account['tenant_id'],account['currency'],config['buyScore'],ai_mode=pre_mode)
-                cand_map={(s['market'],s['symbol']):s for s in cands_pre}
-                for mkt,sym in held_syms+list(cand_map.keys()):
-                    ds_row=db.execute('SELECT bars FROM datasets WHERE tenant_id=? AND symbol=? ORDER BY imported_at DESC LIMIT 1',(account['tenant_id'],mkt+':'+sym)).fetchone()
-                    q_live=self.server.live.fresh_quote(db,mkt,sym)
-                    if ds_row and pre_mode in ('ai_fusion','hybrid','turbo_offense'):
-                        pre_warm.append((mkt,sym,ds_row['bars'],q_live,pre_sess.get('tradeDate')))
-                    elif not ds_row and live_ready and (mkt,sym) in cand_map and len(missing_ds)<10:
-                        missing_ds.append((cand_map[(mkt,sym)],q_live,pre_sess.get('tradeDate')))
-        if missing_ds:
-            for st_obj,q_live,t_day in missing_ds:
-                try:
-                    hist=self.server.live.trading_history(st_obj,tencent_code=(q_live or {}).get('tencentCode'))
-                    with self.store.db()as db:self.server.live.save_dataset(db,account['tenant_id'],st_obj,hist)
-                    if pre_mode in ('ai_fusion','hybrid','turbo_offense') and hist.get('ohlcv'):
-                        pre_warm.append((st_obj['market'],st_obj['symbol'],json.dumps(hist['ohlcv']),q_live,t_day))
-                except Exception:pass
         regime_info=self.market_regime(pre_market)
-        if pre_warm and getattr(self.server,'ai',None):
-            for mkt,sym,raw_bars,q_live,t_day in pre_warm:
-                try:
-                    bars=json.loads(raw_bars)
-                    if len(bars)>=20:
-                        if q_live and t_day:bars=_intraday_bars(mkt,bars,q_live,t_day)
-                        self.server.ai.predict(mkt,sym,bars,horizon=5,use_kronos=True,cache_ttl=120)
-                except Exception:pass
         with self.store.db()as db:
             db.execute('PRAGMA busy_timeout=250')
             db.execute('BEGIN IMMEDIATE');control=db.execute('SELECT * FROM paper_autopilot WHERE account_id=?',(identity,)).fetchone()
