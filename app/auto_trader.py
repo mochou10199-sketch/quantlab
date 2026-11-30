@@ -1,5 +1,6 @@
 """Persistent paper-only trading controller; all fills use the shared exchange validator."""
 import json
+import logging
 import hashlib
 import math
 import queue
@@ -11,6 +12,8 @@ from datetime import datetime,timezone
 from potential import directional_outlook
 from public_data import iso_now
 from trade_analytics import analyze_paper_orders
+
+logger=logging.getLogger(__name__)
 import trading_rules as trading
 
 DEFAULTS=dict(buyScore=65,maxPositionPct=20,reservePct=20,maxPositions=5,stopLossPct=8,takeProfitPct=20,trailingPct=10,maxDrawdownPct=15,dailyLossPct=5,maxDailyTrades=8,intervalSeconds=60,feeBps=3,slippageBps=5,aiMode='potential',aiBuyScore=55,aiSellScore=45)
@@ -312,11 +315,7 @@ def compute_market_regime(bench_bars, quote_changes=None):
     surge_ratio = (sum(1 for x in chgs if x >= 4.0) / len(chgs)) if len(chgs) >= 5 else 0.0
 
     if len(closes) < 20:
-        if breadth is not None and breadth < 0.25:
-            return {'regime': 'defensive', 'exposureCap': 0.45, 'scoreBonus': 5.0, 'turboPosBoost': 0.70, 'breadth': round(breadth, 3)}
-        if breadth is not None and breadth >= 0.65:
-            return {'regime': 'super_bull', 'exposureCap': 1.0, 'scoreBonus': -1.5, 'turboPosBoost': 1.12, 'breadth': round(breadth, 3)}
-        return {'regime': 'bull', 'exposureCap': 1.0, 'scoreBonus': 0.0, 'turboPosBoost': 1.0, 'breadth': round(breadth, 3) if breadth is not None else None}
+        return {'regime': 'unknown', 'exposureCap': 0.0, 'scoreBonus': 0.0, 'turboPosBoost': 0.0, 'breadth': round(breadth, 3) if breadth is not None else None}
 
     last_c = closes[-1]
     ma10 = sum(closes[-10:]) / 10.0
@@ -405,7 +404,7 @@ class AutoTrader:
     def __init__(self,server,execute,error):
         self.server=server;self.store=server.store;self.execute=execute;self.error=error
         self.wakeup=threading.Event();self.prepare_wakeup=threading.Event();self.dirty_lock=threading.Lock();self.dirty_markets={}
-        self._ai_jobs=queue.Queue(maxsize=64);self._ai_lock=threading.Lock();self._ai_pending=set();self._ai_results={};self._ai_worker_started=False
+        self._ai_jobs=queue.Queue(maxsize=64);self._ai_lock=threading.Lock();self._ai_pending=set();self._ai_results={};self._ai_worker_started=False;self._ai_last_error=None
     def quote_committed(self,market):
         with self.dirty_lock:self.dirty_markets.setdefault(market,time.perf_counter_ns())
         self.wakeup.set()
@@ -453,6 +452,8 @@ class AutoTrader:
         value=dict(row)if row else dict(account_id=identity,enabled=False,config=DEFAULTS,status='stopped',high_water=None,last_run=0)
         value.pop('tenant_id',None);value['enabled']=bool(value['enabled']);value['config']=json.loads(value['config'])if isinstance(value['config'],str)else value['config']
         value['events']=[{**dict(r),'detail':json.loads(r['detail'])}for r in db.execute('SELECT created_at,kind,message,detail FROM paper_auto_events WHERE account_id=? ORDER BY id DESC LIMIT 50',(identity,))]
+        with self._ai_lock:
+            value['aiStatus']={'pending':len(self._ai_pending),'lastError':self._ai_last_error}
         value['triggerMode']='committed_quote_event';value['fallbackIntervalSeconds']=value['config']['intervalSeconds']
         scan=db.execute("SELECT status,progress,total,failed_count,current_symbol,updated_at FROM potential_jobs WHERE tenant_id=? AND market=? AND kind='auto_scan' ORDER BY created_at DESC LIMIT 1",(user['tenant_id'],MARKET.get(account['currency']))).fetchone()
         value['marketScan']=dict(scan)if scan else None
@@ -474,19 +475,29 @@ class AutoTrader:
                     self._ai_jobs.put_nowait((key,operation,now))
                     self._ai_pending.add(key)
                 except queue.Full:
-                    pass
+                    self._ai_last_error={'message':'AI 请求队列已满，等待重试','at':iso_now()}
             if not self._ai_worker_started:
                 self._ai_worker_started=True
-                threading.Thread(target=self._ai_work,daemon=True,name='paper-ai-predictions').start()
+                for index in range(4):
+                    threading.Thread(target=self._ai_work,daemon=True,name='paper-ai-predictions-%d'%index).start()
         return None
     def _ai_work(self):
         while True:
             key,operation,queued_at=self._ai_jobs.get()
+            error=None
             try:
-                result=operation() if time.monotonic()-queued_at < 15 else None
-            except Exception:
+                if time.monotonic()-queued_at >= 15:
+                    error='AI 请求排队超时，将重新尝试'
+                    result=None
+                else:
+                    result=operation()
+            except Exception as exc:
+                logger.warning('后台 AI 请求失败 (%s): %s',key[0],exc)
+                error='AI 服务请求失败，请检查服务日志'
                 result=None
             with self._ai_lock:
+                if error:self._ai_last_error={'message':error,'at':iso_now()}
+                elif result is not None:self._ai_last_error=None
                 self._ai_results[key]=(queued_at,result)
                 self._ai_pending.discard(key)
                 if len(self._ai_results)>512:
@@ -507,14 +518,14 @@ class AutoTrader:
             # Bucket prices conservatively so a material move invalidates old predictions.
             price=float(last.get('close') or 0)
             key=('predict',tenant,market,symbol,last.get('date'),len(bars),round(math.log(price)/0.003) if price>0 else 0)
-            return self._async_ai(key,lambda:ai.predict(market,symbol,bars,horizon=5,use_kronos=True,cache_ttl=120))
+            return self._async_ai(key,lambda:ai.predict(market,symbol,bars,horizon=5,use_kronos=True,cache_ttl=0))
         except Exception:
             return None
     def market_regime(self,market,db=None,force_eval=False):
         """Evaluate 4-stage index trend & breadth regime from cached 5y benchmark bars + live quotes."""
         ai=getattr(self.server,'ai',None)
         if not force_eval and (not ai or not getattr(ai,'auto_start',False)):
-            return {'regime':'bull','exposureCap':1.0,'scoreBonus':0.0,'turboPosBoost':1.0}
+            return {'regime':'unknown','exposureCap':0.0,'scoreBonus':0.0,'turboPosBoost':0.0}
         now_m=time.monotonic()
         cached=getattr(self,'_regime_cache',{}).get(market)
         if not force_eval and cached and now_m-cached[0]<90:
@@ -553,7 +564,7 @@ class AutoTrader:
     def topk_rankings(self,market):
         ai=getattr(self.server,'ai',None)
         if not ai:return None
-        return self._async_ai(('rankings',market),lambda:ai.portfolio_rankings(market,cache_ttl=120))
+        return self._async_ai(('rankings',market),lambda:ai.portfolio_rankings(market,cache_ttl=0))
     def candidates(self,db,tenant,currency,threshold,ai_mode='potential'):
         values=[]
         seen=set()
@@ -866,14 +877,17 @@ class AutoTrader:
                 history=self.server.live.trading_history(stock)
                 with self.store.db()as db:self.server.live.save_dataset(db,account['tenant_id'],stock,history)
                 added=True
-            except Exception:continue
+            except Exception as exc:
+                logger.warning('自动交易历史行情准备失败 %s:%s: %s',stock.get('market'),stock.get('symbol'),exc)
+                continue
         if added:
             if getattr(self.server,'live',None):self.server.live.quote_wakeup.set()
             self.quote_committed(market)
     def cycle(self,identity,force=False):
         started=time.perf_counter_ns()
         try:self.evaluate_conditionals(identity)
-        except Exception:pass
+        except Exception:
+            logger.exception('条件单检查失败，账户 %s',identity)
         try:
             result=self._cycle(identity,force)
         except Exception:
@@ -1026,6 +1040,10 @@ class AutoTrader:
             candidates=self.candidates(db,account['tenant_id'],account['currency'],config['buyScore'],ai_mode=ai_mode)
             if stale:
                 self.event(db,identity,'wait','部分持仓报价过期：继续选股与有效持仓卖出，暂停新增买入及账户回撤更新',{'symbols':stale,'candidates':len(candidates),'equity':None})
+                db.execute("UPDATE paper_autopilot SET status='waiting' WHERE account_id=?",(identity,))
+                return True
+            if regime_info['regime']=='unknown':
+                self.event(db,identity,'wait','市场基准数据不足：暂停新增买入，继续检查现有持仓风险',{'candidates':len(candidates),'regime':'unknown'})
                 db.execute("UPDATE paper_autopilot SET status='waiting' WHERE account_id=?",(identity,))
                 return True
             if not decisions and count+2<=config['maxDailyTrades']:
@@ -1212,7 +1230,8 @@ class AutoTrader:
                     for cid_acc in cond_accs:
                         if stop.is_set():break
                         try:self.evaluate_conditionals(cid_acc)
-                        except Exception:pass
+                        except Exception:
+                            logger.exception('条件单后台检查失败，账户 %s',cid_acc)
                     for account in accounts:
                         if stop.is_set():break
                         identity=account['account_id']
@@ -1230,7 +1249,8 @@ class AutoTrader:
                                 with self.store.db()as db:tenant=db.execute('SELECT tenant_id FROM paper_accounts WHERE id=?',(identity,)).fetchone()[0]
                                 self.server.timings.record(tenant,'quote_to_decision',500,(time.perf_counter_ns()-triggered)/1000000)
                             with self.store.db()as db:self.event(db,identity,'error','自动检查异常，本轮未完成',{'reason':str(exc)})
-                except Exception:pass
+                except Exception:
+                    logger.exception('自动交易后台调度失败')
         def prepare_work():
             while not stop.is_set():
                 self.prepare_wakeup.clear()
@@ -1242,7 +1262,8 @@ class AutoTrader:
                         cfg=json.loads(account['config'])
                         with self.store.db()as db:candidates=self.candidates(db,account['tenant_id'],account['currency'],cfg['buyScore'],ai_mode=cfg.get('aiMode','potential'))
                         self.prepare(account,candidates)
-                except Exception:pass
+                except Exception:
+                    logger.exception('自动交易资料准备失败')
                 self.prepare_wakeup.wait(4)
         threading.Thread(target=work,daemon=True).start()
         threading.Thread(target=prepare_work,daemon=True).start()

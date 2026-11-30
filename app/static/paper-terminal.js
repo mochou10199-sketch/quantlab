@@ -210,6 +210,7 @@ function updateTerminalAuto(value,syncConfig=false){
  setPaperText($('#auto-start'),value.status==='risk_paused'?'恢复自动交易（重设风控基准）':'开启自动交易');
  if(syncConfig)$('#auto-error').textContent='';
  }
+ setPaperText($('#auto-ai-status'),`AI 请求排队：${Number(value.aiStatus?.pending||0)}${value.aiStatus?.lastError?' · '+value.aiStatus.lastError.message:''}`);
  setPaperText($('#auto-last-run'),value.last_run?new Date(value.last_run*1000).toLocaleString('zh-CN'):'尚未运行');
  setPaperText($('#auto-high-water'),(value.high_water==null?'—':money(value.high_water))+' '+state.account.currency);
  renderTerminalScan(value);

@@ -15,6 +15,9 @@ class AutoTraderTests(unittest.TestCase):
     def setUp(self):
         helpers.PotentialAPITests.setUp(self)
         self.server.strict_data=True
+        # Trading behavior tests use a known regime; unknown-data behavior is tested separately.
+        regime=patch.object(self.server.autopilot,'market_regime',return_value={'regime':'bull','exposureCap':1.0,'scoreBonus':0.0,'turboPosBoost':1.0})
+        regime.start();self.addCleanup(regime.stop)
         code,value=self.request('/api/paper/accounts','POST',dict(name='isolated test',currency='CNY',initialCash=100000),self.a)
         self.assertEqual(code,201);self.account=value['id'];self.path='/api/paper/accounts/'+self.account+'/autopilot'
         self.now=datetime.now(timezone.utc);self.day=trading.local_time('CN',self.now).date().isoformat()
@@ -38,6 +41,24 @@ class AutoTraderTests(unittest.TestCase):
             self.server.autopilot.cycle(self.account)
     def reset_cycle(self):
         with self.server.store.db()as db:db.execute('UPDATE paper_autopilot SET last_run=0 WHERE account_id=?',(self.account,))
+    def test_unknown_regime_blocks_new_buys(self):
+        self.start()
+        with patch.object(self.server.autopilot,'market_regime',return_value={'regime':'unknown','exposureCap':0.0,'scoreBonus':0.0,'turboPosBoost':0.0}):
+            self.cycle()
+        with self.server.store.db() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM paper_orders WHERE account_id=?',(self.account,)).fetchone()[0],0)
+            event=db.execute('SELECT message FROM paper_auto_events WHERE account_id=? ORDER BY id DESC LIMIT 1',(self.account,)).fetchone()
+            self.assertIn('市场基准数据不足',event['message'])
+    def test_unknown_regime_still_checks_stop_loss(self):
+        self.start();self.cycle();self.quote(9.1)
+        with self.server.store.db() as db:
+            db.execute('UPDATE paper_orders SET filled_at=?',((self.now-timedelta(days=1)).isoformat(),))
+        self.reset_cycle()
+        with patch.object(self.server.autopilot,'market_regime',return_value={'regime':'unknown','exposureCap':0.0,'scoreBonus':0.0,'turboPosBoost':0.0}):
+            self.cycle()
+        with self.server.store.db() as db:
+            sides=[r['side'] for r in db.execute('SELECT side FROM paper_orders WHERE account_id=? ORDER BY rowid',(self.account,))]
+            self.assertEqual(sides,['buy','sell'])
     def test_default_stopped_and_account_isolation_and_validation(self):
         self.assertFalse(self.request(self.path,user=self.a)[1]['enabled'])
         self.assertEqual(self.request(self.path,user=self.b)[0],404)

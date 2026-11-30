@@ -1,6 +1,7 @@
 """Provider-only datasets and server-side polling. Source timestamps are never rewritten."""
 import hashlib
 import json
+import logging
 import re
 import threading
 import time
@@ -13,6 +14,8 @@ from potential_service import identifier
 from quant import parse_csv
 from settings import QUOTE_HTTP_WORKERS,QUOTE_INTERVAL_SECONDS
 import hk_instruments
+
+logger=logging.getLogger(__name__)
 
 class LiveData:
     def __init__(self,potential):
@@ -28,8 +31,8 @@ class LiveData:
             if require_fresh:self.fail(409,'未取得真实报价，请先打开该股票等待自动更新')
             return None
         quote=json.loads(row['quote']);stamp=date_time(quote.get('asOf'));fetched=date_time(quote.get('fetchedAt'));now=datetime.now(timezone.utc)
-        # Public HKEX internet feeds carry a mandatory 15-minute (900s) exchange delay.
-        max_age=1800 if market=='HK' else 300
+        # Delayed feeds remain visible, but cannot support an immediate simulated fill.
+        max_age=90
         fresh=bool(stamp and fetched and 0<=(now-stamp).total_seconds()<=max_age and 0<=(now-fetched).total_seconds()<=30 and not row['error'])
         quote.update(attemptedAt=row['attempted_at'],error=row['error'],fresh=fresh,realtimeCertified=False)
         if require_fresh and not fresh:self.fail(409,'报价延迟、休市、断连或超过新鲜度阈值，禁止以旧报价模拟即时成交')
@@ -101,9 +104,16 @@ class LiveData:
                 if stop and stop.is_set():break
                 chunk=stocks[start:start+450]
                 t0=time.monotonic()
-                try:quotes=self.provider.batch_quotes(chunk)
-                except Exception:quotes={}
-                if not quotes:continue
+                try:
+                    quotes=self.provider.batch_quotes(chunk)
+                    if not quotes:raise DataUnavailable('行情源未返回报价')
+                except Exception as exc:
+                    logger.warning('行情批量抓取失败 %s: %s',market,exc)
+                    with self.feed_lock:
+                        self.feed_metrics['attempts']+=1;self.feed_metrics['failures']+=1
+                        self.feed_metrics['lastAttemptAt']=iso_now();self.feed_metrics['lastError']=str(exc)
+                        self.feed_metrics['lastRoundTripMs']=round((time.monotonic()-t0)*1000,3)
+                    continue
                 now_iso=iso_now()
                 now_utc=datetime.now(timezone.utc)
                 rows_to_write=[]
@@ -119,7 +129,7 @@ class LiveData:
                     total_saved+=len(rows_to_write)
                     with self.feed_lock:
                         self.feed_metrics['attempts']+=1;self.feed_metrics['successes']+=1
-                        self.feed_metrics['lastAttemptAt']=now_iso;self.feed_metrics['lastSuccessAt']=now_iso
+                        self.feed_metrics['lastAttemptAt']=now_iso;self.feed_metrics['lastSuccessAt']=now_iso;self.feed_metrics['lastError']=None
                         self.feed_metrics['lastRoundTripMs']=round((time.monotonic()-t0)*1000,3)
         try:self.export_full_universe()
         except Exception:pass
